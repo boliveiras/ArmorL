@@ -11,21 +11,31 @@
 # Impacto é o risco de quebrar algo ao aplicar, não a gravidade da falha. Comece pelo baixo, use a
 # máquina por alguns dias e só então suba um nível.
 #
-# Antes de mudar qualquer coisa, grava o estado atual em dois lugares:
-#   /tmp/hardening/<data-hora>      fácil de achar
-#   /var/backups/armor/<data-hora>  a cópia que sobrevive ao reboot (o /tmp do Ubuntu 26.04 fica na memória e some)
-# Cada execução gera um relatório em Excel com a data no nome: o check mostra como a máquina está, e o apply
-# compara como estava com como ficou. Tudo o que ele faz, inclusive o motivo de cada erro, fica em
-# execution.log (RFC 5424), nas mesmas duas pastas.
+# A ordem é Check, Analyze, Apply e, se precisar, Restore:
+#   Check    mede a adesão e salva o backup da máquina como está.
+#   Analyze  mostra o que mudaria e o que pode quebrar. Não muda nada.
+#   Apply    aplica. Não cria backup: usa o do Check. Se não houver um, salva antes de mudar.
+#   Restore  volta a máquina para o Check escolhido.
+#
+# Para aplicar em camadas (baixo, depois médio), rode um Check antes de cada nível, já com a máquina reiniciada.
+# Sem ele, o Restore desfaz os dois níveis juntos.
+#
+# Tudo fica em dois lugares:
+#   /tmp/hardening      fácil de achar
+#   /var/backups/armor  a cópia que sobrevive ao reboot (o /tmp do Ubuntu 26.04 fica na memória e some)
+# O relatório é um Excel por dia, <máquina>-DD-MM-AAAA.xlsx, que cresce a cada execução: hora, o que foi feito e
+# como a adesão mudou. O motivo de cada erro fica em execution.log (RFC 5424).
 #
 # AVISO: aplicar estes controles sem os devidos testes é por conta e risco de quem executa. Os autores e
 # colaboradores não se responsabilizam por nenhum problema causado pela aplicação.
 #
-# ENGLISH: UNDER TESTING, not validated for production use yet. Run it without options for the interactive
-# mode, or use --action check, analyze, simulate, apply or restore. Impact is the risk of breaking something
-# when a control is applied. The state is saved before any change, every run creates one Excel report, and
-# execution.log keeps the reason of each error. Applying these controls without proper testing is at the sole
-# risk of whoever runs them; the authors and contributors are not liable for any problem.
+# ENGLISH: UNDER TESTING, not validated for production use yet. Run it without options for the interactive mode,
+# or use --action check, analyze, apply or restore, in this order. Check measures compliance and saves the backup,
+# Analyze shows what would change and what may break, Apply changes the machine, and Restore goes back to a Check.
+# To be able to undo a single level, run Check before applying each one. Impact is the risk of breaking something
+# when a control is applied. There is one Excel report per day, <machine>-DD-MM-YYYY.xlsx, and execution.log keeps
+# the reason of each error. Applying these controls without proper testing is at the sole risk of whoever runs them;
+# the authors and contributors are not liable for any problem.
 #
 # SPDX-License-Identifier: MIT
 # Segurança: tier 1 (script local, só root). Rede, banco e autenticação: N/A, o script não usa.
@@ -55,7 +65,7 @@ readonly PT EN IDIOMA IDIOMA_PEDIDO IDIOMA_RUIM="${IDIOMA_RUIM:-}"
 export LC_ALL=C
 umask 022
 
-readonly VERSAO="0.13.0"
+readonly VERSAO="0.14.0"
 ARQUIVO="$(readlink -f -- "${BASH_SOURCE[0]:-$0}" || true)"; readonly ARQUIVO
 readonly RAIZ_TMP="/tmp/hardening"
 readonly RAIZ_FIXA="/var/backups/armor"
@@ -64,7 +74,8 @@ readonly NIVEIS=(baixo medio alto critico)
 declare -rA NIVEL_INGLES=([baixo]=low [medio]=medium [alto]=high [critico]=critical)
 # Situação, resultado e parecer são comparados em português no código inteiro; a tradução é só ao mostrar
 declare -A NOMES=([baixo]=low [medio]=medium [alto]=high [critico]=critical [todos]=all [RESUMO]=SUMMARY
-    ["Aplicado"]="Applied" ["Restaurado"]="Restored" ["Já conforme"]="Already compliant" ["Seria aplicado"]="Would be applied" ["Não aplicado"]="Not applied" ["Falhou"]="Failed"
+    ["Resumo"]="Summary" ["Execuções"]="Runs" ["Mudanças"]="Changes" ["Análise"]="Analysis" ["Controles"]="Controls"
+    ["Aplicado"]="Applied" ["Restaurado"]="Restored" ["Já conforme"]="Already compliant" ["Não aplicado"]="Not applied" ["Falhou"]="Failed"
     ["Não se aplica"]="Not applicable" ["Conferir à mão"]="Check manually" ["Corrigir à mão"]="Fix manually"
     ["Uso observado"]="Usage found" ["Confirmar antes"]="Confirm first" ["Não verificado"]="Not checked" ["Nenhum sinal"]="No sign of use"
     ["Sem verificação automática"]="No automatic check" ["Sem risco conhecido"]="No known risk" ["deve quebrar"]="likely to break" ["confirme antes"]="confirm first")
@@ -85,6 +96,10 @@ LOGS=(); LOG_FALHOU=0      # execution.log abertos nesta execução
 ULTIMO_ERRO=""             # código do último erro, para o fim da execução
 TRABALHO=""                # pasta temporária desta execução, apagada na saída
 SISTEMA=""                 # nome e versão do sistema
+HORA=""; DIA=""            # quando a ação começou, para o relatório do dia
+ESCOLHIDO=""; DE_FORA=""   # o que foi pedido, como aparece no relatório, e os pendentes deixados de fora
+NO_HISTORICO=""            # 1 quando esta execução já está guardada para o relatório
+FOTO=""; FOTO_NOVA=0       # a foto do Check em uso, e se foi esta execução que a tirou
 EVOLUIU=""                 # 1 quando esta execução mudou algo e há um antes e um depois para comparar
 TERMINAL=""                # ajustes do terminal guardados enquanto a lista com setas está aberta
 APONTADOS=""               # no modo interativo, arquivo com o que a última análise apontou
@@ -99,11 +114,12 @@ readonly RESPONSABILIDADE=(
 readonly BASELINE="Ubuntu 26.04 LTS"
 
 DETALHE=""                 # cada verificação explica aqui o que encontrou
-BK_TMP=""; BK_FIXO=""      # pastas de backup desta execução
+BK_TMP=""; BK_FIXO=""      # onde esta aplicação anota o que vai mudar
 declare -A VISTO=()        # o que já foi guardado nesta execução
 declare -a IDS=() TODOS=() MENSAGENS=()
 declare -A NIVEL=() TIPO=() ARGS=() TITULO=() MOTIVO=() SITUACAO=() ACHADO=()
 declare -A SECAO=() JUSTIFICATIVA=() ANTES=() ACHADO_ANTES=() FEITO=()
+declare -A PARECER=() EVIDENCIA=() SEM_LER=() LIMITES=() # o que o Analyze achou
 declare -A SAIDA=([mudou]=false [reiniciar]=false [aplicados]=0 [falhas]=0 [pendentes]=null [corrigir_a_mao]=null [adesao_antes]=null [adesao]=null [proximo_nivel]="" [backup]="" [relatorio]="" [excluir]="" [confirmar]="")
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -226,6 +242,8 @@ vigia_sinais() { # sem isto, Ctrl+C ou janela fechada no meio terminaria no regi
 ao_sair() { # ao_sair <código>: fecha o registro e, com --silent, escreve o JSON
     local r=failure texto="${PT:+com falha}${EN:+with failures}" codigo="$1" aplicados="${SAIDA[aplicados]}" falhas="${SAIDA[falhas]}" erro="$ULTIMO_ERRO"
     devolve_terminal # Ctrl+C no meio da lista
+    # Mudou a máquina e parou antes de guardar: o Excel fica para a próxima execução, que agora a pessoa quer sair logo
+    [[ -z "$INICIO" || "${SAIDA[mudou]}" == false || -n "$NO_HISTORICO" ]] || guarda_execucao 1 2>/dev/null || true
     [[ -z "$TRABALHO" ]] || rm -rf -- "$TRABALHO"
     if [[ -n "$INICIO" ]]; then
         if ((INTERROMPIDO)); then
@@ -271,16 +289,23 @@ Em homologação: uso em produção ainda não validado.
 Uso: sudo bash ArmorL.sh [opções]
 Sem opções, abre o modo interativo. Com elas, roda direto e sai.
 
-  --action AÇÃO         menu (padrão, o modo interativo), check (verificar), analyze (analisar), simulate (simular),
-                        apply (aplicar) ou restore (restaurar)
-                        analyze só lê: procura quem depende do que cada controle muda
-                        e sugere o que pôr em --exclude
+  --action AÇÃO         menu (padrão, o modo interativo) ou, nesta ordem:
+                        check    mede a adesão e salva o backup da máquina como está
+                        analyze  mostra o que mudaria e o que pode quebrar, e sugere
+                                 o que pôr em --exclude; não muda nada
+                        apply    aplica; não cria backup, usa o do check (sem um,
+                                 salva antes de mudar)
+                        restore  volta a máquina para o check escolhido
+                        Para aplicar em camadas (baixo, depois médio), rode um check
+                        antes de cada nível, já com a máquina reiniciada. Sem ele, o
+                        restore desfaz os dois níveis juntos.
   --days N              dias de log que o analyze olha (padrão: 7)
   --level LISTA         low (baixo), medium (médio), high (alto), critical (crítico)
   --control LISTA       só estes, pelo número (ex.: 3.3.1.1,3.3.1.2)
   --exclude LISTA       não aplica estes
   --full                todos os níveis de uma vez, inclusive o crítico (IMPACTO MUITO GRANDE)
-  --backup DATA-HORA    qual backup restaurar (ex.: 20261228-213000), ou "latest", o último
+  --backup DATA-HORA    para qual backup voltar: o nome da pasta (ex.: 20261228-213000),
+                        ou "latest", o check anterior ao último apply
   --banner TEXTO        frase exibida antes do login
   --force-routing       desliga o encaminhamento de pacotes mesmo com Docker ou libvirt
   --language IDIOMA     auto (padrão: o do sistema), pt-BR ou en-US
@@ -301,15 +326,23 @@ Under testing: not validated for production use yet.
 Usage: sudo bash ArmorL.sh [options]
 Without options it opens the interactive mode. With them, it runs straight through and exits.
 
-  --action ACTION       menu (default, the interactive mode), check, analyze, simulate, apply or restore
-                        analyze only reads: it looks for who depends on what each control changes
-                        and suggests what to put in --exclude
+  --action ACTION       menu (default, the interactive mode) or, in this order:
+                        check    measures compliance and saves the backup of the machine
+                        analyze  shows what would change and what may break, and suggests
+                                 what to put in --exclude; changes nothing
+                        apply    applies; creates no backup, uses the one from check
+                                 (without one, saves it before changing anything)
+                        restore  brings the machine back to the check you choose
+                        To apply in layers (low, then medium), run a check before each
+                        level, with the machine already restarted. Without it, restore
+                        undoes both levels together.
   --days N              days of logs analyze looks at (default: 7)
   --level LIST          low, medium, high, critical
   --control LIST        only these, by number (e.g. 3.3.1.1,3.3.1.2)
   --exclude LIST        do not apply these
   --full                every level at once, including critical (VERY LARGE IMPACT)
-  --backup DATE-TIME    which backup to restore (e.g. 20261228-213000), or "latest"
+  --backup DATE-TIME    which backup to go back to: the folder name (e.g. 20261228-213000),
+                        or "latest", the check before the last apply
   --banner TEXT         sentence shown before login
   --force-routing       turns packet forwarding off even with Docker or libvirt
   --language LANGUAGE   auto (default: the one of the system), pt-BR or en-US
@@ -326,14 +359,13 @@ EOF
     cat <<EOF
   sudo bash ArmorL.sh
   sudo bash ArmorL.sh --action check
-  sudo bash ArmorL.sh --action analyze --level medium
-  sudo bash ArmorL.sh --action simulate --level low,medium
+  sudo bash ArmorL.sh --action analyze --level low,medium
   sudo bash ArmorL.sh --action apply --level low --exclude 2.2.4
   sudo bash ArmorL.sh --action apply --level low --silent
   sudo bash ArmorL.sh --action apply --full --accept-risk --silent
   sudo bash ArmorL.sh --action restore --backup latest
 
-${PT:+Relatórios e registro (syslog, RFC 5424):}${EN:+Reports and log (syslog, RFC 5424):} $RAIZ_FIXA, $RAIZ_TMP
+${PT:+Backup, relatório do dia (Excel) e registro (syslog, RFC 5424):}${EN:+Backup, report of the day (Excel) and log (syslog, RFC 5424):} $RAIZ_FIXA, $RAIZ_TMP
 
 $(printf '%s\n' "${RESPONSABILIDADE[@]}")
 EOF
@@ -366,7 +398,7 @@ parse_args() {
         esac
         shift $((1 + precisa))
     done
-    case "$ACAO" in menu | check | analyze | simulate | apply | restore) ;; *) param_ruim "${PT:+Ação inválida: $ACAO. Use check, analyze, simulate, apply ou restore.}${EN:+Invalid action: $ACAO. Use check, analyze, simulate, apply or restore.}" ;; esac
+    case "$ACAO" in menu | check | analyze | apply | restore) ;; *) param_ruim "${PT:+Ação inválida: $ACAO. Use check, analyze, apply ou restore.}${EN:+Invalid action: $ACAO. Use check, analyze, apply or restore.}" ;; esac
     [[ "$DIAS" =~ ^[1-9][0-9]{0,2}$ ]] || param_ruim "${PT:+Use --days com um número de 1 a 999.}${EN:+Use --days with a number from 1 to 999.}"
     local n pedido internos=""
     for pedido in ${SO_NIVEIS//,/ }; do
@@ -389,8 +421,8 @@ checa_requisitos() {
     ((EUID == 0)) || precisa NOT_ROOT "${PT:+O ArmorL não está rodando como root.}${EN:+ArmorL is not running as root.}" "${PT:+Rode com sudo: sudo bash $0}${EN:+Run it with sudo: sudo bash $0}"
     ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404)) || precisa BASH_VERSION "${PT:+O bash daqui é o $BASH_VERSION, e o ArmorL precisa do 4.4 ou mais novo.}${EN:+This is bash $BASH_VERSION, and ArmorL needs 4.4 or newer.}" "${PT:+Atualize com sudo apt install bash.}${EN:+Update it with sudo apt install bash.}"
     id_like="$(. /etc/os-release 2>/dev/null; printf '%s %s' "${ID:-}" "${ID_LIKE:-}")"
-    [[ " $id_like " == *" ubuntu "* || " $id_like " == *" debian "* ]] || precisa UNSUPPORTED_SYSTEM "${PT:+Não há controles para este sistema: $SISTEMA.}${EN:+There are no controls for this system: $SISTEMA.}" "${PT:+O ArmorL foi feito para o Ubuntu 26.04. Outros sistemas da família Debian rodam por sua conta: simule antes.}${EN:+ArmorL was made for Ubuntu 26.04. Other Debian-family systems run at your own risk: simulate first.}"
-    for c in apt-get:apt dpkg-query:dpkg systemctl:systemd systemd-analyze:systemd sysctl:procps findmnt:util-linux modprobe:kmod stat:coreutils find:findutils awk:mawk sed:sed tac:coreutils tee:coreutils runuser:util-linux getent:libc-bin chage:passwd; do
+    [[ " $id_like " == *" ubuntu "* || " $id_like " == *" debian "* ]] || precisa UNSUPPORTED_SYSTEM "${PT:+Não há controles para este sistema: $SISTEMA.}${EN:+There are no controls for this system: $SISTEMA.}" "${PT:+O ArmorL foi feito para o Ubuntu 26.04. Outros sistemas da família Debian rodam por sua conta: rode antes o Analyze.}${EN:+ArmorL was made for Ubuntu 26.04. Other Debian-family systems run at your own risk: run Analyze first.}"
+    for c in apt-get:apt dpkg-query:dpkg systemctl:systemd systemd-analyze:systemd sysctl:procps findmnt:util-linux modprobe:kmod stat:coreutils find:findutils awk:mawk sed:sed tac:coreutils tee:coreutils tar:tar sha256sum:coreutils runuser:util-linux getent:libc-bin chage:passwd; do
         tem "${c%:*}" || precisa PROGRAM_MISSING "${PT:+O comando ${c%:*} não existe aqui.}${EN:+The ${c%:*} command does not exist here.}" "${PT:+Instale com sudo apt install ${c#*:}.}${EN:+Install it with sudo apt install ${c#*:}.}"
     done
     [[ -d /run/systemd/system ]] || precisa NO_SYSTEMD "${PT:+O systemd não está em execução.}${EN:+systemd is not running.}" "${PT:+Em contêiner sem systemd os serviços não podem ser configurados. Aplique na máquina que hospeda o contêiner, ou na imagem.}${EN:+In a container without systemd the services cannot be configured. Apply it on the host machine, or in the image.}"
@@ -403,7 +435,7 @@ checa_requisitos() {
         for f in "${falta[@]}"; do IFS=$'\t' read -r codigo item como <<<"$f"; recusa "$codigo" "$item" "$como"; done
         return 1
     fi
-    [[ "$SISTEMA" == *"26.04"* ]] || log_warn "${PT:+Os controles são do Ubuntu 26.04, e este é $SISTEMA. Simule antes e compare com o seu scanner.}${EN:+The controls are for Ubuntu 26.04, and this is $SISTEMA. Simulate first and compare with your scanner.}"
+    [[ "$SISTEMA" == *"26.04"* ]] || log_warn "${PT:+Os controles são do Ubuntu 26.04, e este é $SISTEMA. Rode antes o Analyze e compare com o seu scanner.}${EN:+The controls are for Ubuntu 26.04, and this is $SISTEMA. Run Analyze first and compare with your scanner.}"
     if tem systemd-detect-virt && c="$(systemd-detect-virt --container 2>/dev/null)"; then
         log_warn "${PT:+Ambiente $c: kernel, módulos e montagens podem não aceitar mudança.}${EN:+$c environment: kernel, modules and mounts may not accept changes.}"
     fi
@@ -441,12 +473,130 @@ prepara_raiz() { # prepara_raiz <pasta>
     chmod 700 -- "$1"
 }
 
-abre_backup() {
-    local id; id="$(date +%Y%m%d-%H%M%S)"
-    BK_TMP="$RAIZ_TMP/$id"; BK_FIXO="$RAIZ_FIXA/$id"
-    mkdir -m 700 -- "$BK_TMP" "$BK_FIXO"
-    printf '#armor %s\t%s\t%s\n' "$VERSAO" "$HOSTNAME" "$1" | tee "$BK_TMP/manifesto.tsv" >"$BK_FIXO/manifesto.tsv"
+# --- foto: o backup que o Check salva ---
+# Cada foto é uma pasta com a data e a hora: a situação de todos os controles e uma cópia da /etc. O Apply não cria
+# backup: a cada mudança, anota antes na foto mais nova o que vai mudar (apply-<data-hora>/manifesto.tsv, com os
+# arquivos de antes ao lado). O Restore desfaz essas anotações, e só elas: o que outra pessoa mudou fica.
+# Até a 0.13 cada aplicação tinha a própria pasta, com o manifesto direto nela, e elas continuam valendo.
+data_do_carimbo() { # 20261230-091000 vira 30/12/2026 09:10
+    local a="${1:0:4}" m="${1:4:2}" d="${1:6:2}" h="${1:9:2}:${1:11:2}"
+    printf '%s' "${PT:+$d/$m/$a $h}${EN:+$a-$m-$d $h}"
+}
+novo_carimbo() { # novo_carimbo <começo do caminho, dentro das duas pastas>: define CARIMBO. Dois nomes iguais no mesmo segundo apagariam um backup
+    while :; do
+        CARIMBO="$(date +%Y%m%d-%H%M%S)"
+        [[ -e "$RAIZ_FIXA/$1$CARIMBO" || -e "$RAIZ_TMP/$1$CARIMBO" ]] || return 0
+        sleep 0.2
+    done
+}
+lista_fotos() { # da mais nova para a mais antiga; vale a cópia fixa e, na falta dela, a do /tmp
+    local r d
+    for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do
+        for d in "$r"/*/; do
+            d="${d%/}"
+            if [[ "${d##*/}" =~ ^[0-9]{8}-[0-9]{6}$ && ! -L "$d" && (-f "$d/foto.tsv" || -f "$d/manifesto.tsv") && "$(stat -c '%u' "$d")" == 0 ]]; then printf '%s\n' "${d##*/}"; fi
+        done
+    done | sort -ru
+    return 0
+}
+pasta_foto() { local r; for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do [[ ! -f "$r/$1/foto.tsv" && ! -f "$r/$1/manifesto.tsv" ]] || { printf '%s' "$r/$1"; return 0; }; done; }
+aplicacoes_de() { # aplicacoes_de <foto>: as que ainda valem, da mais nova para a mais antiga
+    local p d; p="$(pasta_foto "$1")"
+    if [[ ! -f "$p/foto.tsv" ]]; then [[ -e "$p/restaurado" ]] || printf '%s\n' "$1"; return 0; fi
+    for d in "$p"/apply-*/; do
+        d="${d%/}"
+        [[ ! "${d##*/}" =~ ^apply-[0-9]{8}-[0-9]{6}$ || -e "$d/restaurado" ]] || printf '%s\n' "$1/${d##*/}"
+    done | sort -r
+}
+pasta_aplicacao() { # pasta_aplicacao <aplicação>: a cópia que dá para ler, ou nada. Queda de energia pode cortar uma delas
+    local r
+    for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do
+        [[ -f "$r/$1/manifesto.tsv" ]] || continue
+        [[ "$(head -n1 -- "$r/$1/manifesto.tsv" | tr -d '\0')" != '#armor '*$'\t'*$'\t'* ]] || { printf '%s' "$r/$1"; return 0; }
+    done
+}
+foto_atual() { # define FOTO, a que o próximo Apply pode usar, ou vazio
+    # Só a mais nova serve, e só se for desta máquina: assim a ordem das pastas é sempre a ordem do que foi feito
+    local f p maquina=""
+    FOTO=""
+    while IFS= read -r f; do
+        p="$(pasta_foto "$f")"
+        [[ ! -e "$p/superada" && ! (-f "$p/manifesto.tsv" && -e "$p/restaurado") ]] || continue
+        [[ -f "$p/foto.tsv" ]] || return 0
+        IFS=$'\t' read -r _ maquina _ <"$p/foto.tsv" || true
+        [[ "$maquina" != "$HOSTNAME" ]] || FOTO="$f"
+        return 0
+    done < <(lista_fotos)
+}
+espelha() { # espelha <foto>: repõe a cópia que falta. A do /tmp some no reboot
+    local r de; de="$(pasta_foto "$1")"
+    for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do
+        [[ -f "$r/$1/foto.tsv" ]] || { rm -rf -- "${r:?}/$1" && cp -a -- "$de" "$r/"; } || return 1
+    done
+}
+tira_foto() { # tira_foto <1 quando quem tira é o Apply>: define FOTO e FOTO_NOVA. Se nada mudou, continua valendo a última
+    local id r p antiga="" assinatura valores="$TRABALHO/valores.tsv" etc="$TRABALHO/etc.tar.gz"
+    FOTO_NOVA=0
+    for id in "${TODOS[@]}"; do printf '%s\t%s\t%s\n' "$id" "${SITUACAO[$id]}" "${ACHADO[$id]//[$'\n\t']/ }"; done >"$valores" || return 1
+    # O código 1 do tar é arquivo que mudou durante a leitura: a cópia continua boa
+    assinatura="$({ cat -- "$valores"; tar -C / --sort=name --mtime=@0 -cf - etc 2>/dev/null || (($? == 1)); } | sha256sum)" || return 1
+    foto_atual
+    if [[ -n "$FOTO" && -z "$(aplicacoes_de "$FOTO")" ]]; then
+        p="$(pasta_foto "$FOTO")"
+        IFS=$'\t' read -r _ _ _ _ antiga <"$p/foto.tsv" || true
+        [[ "$antiga" != "${assinatura%% *}" ]] || { espelha "$FOTO"; return; }
+    fi
+    tar -C / -czpf "$etc" etc 2>/dev/null || (($? == 1)) || return 1
+    adesao todos SITUACAO
+    novo_carimbo ""; FOTO="$CARIMBO"
+    for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do
+        # O foto.tsv vai por último: pasta sem ele é foto que não terminou, e ninguém a usa
+        if ! { mkdir -m 700 -- "$r/$FOTO" && install -m 600 -- "$valores" "$etc" "$r/$FOTO/" &&
+            printf '#foto %s\t%s\t%s\t%s\t%s\n' "$VERSAO" "$HOSTNAME" "$AD_PCT" "$1" "${assinatura%% *}" >"$r/$FOTO/foto.tsv"; }; then
+            rm -rf -- "${RAIZ_FIXA:?}/$FOTO" "${RAIZ_TMP:?}/$FOTO"; return 1
+        fi
+    done
+    FOTO_NOVA=1
+    registro BACKUP info "${PT:+Foto da máquina salva em $RAIZ_FIXA/$FOTO e $RAIZ_TMP/$FOTO}${EN:+Snapshot of the machine saved to $RAIZ_FIXA/$FOTO and $RAIZ_TMP/$FOTO}" result success backup "$FOTO"
+}
+abre_aplicacao() { # abre_aplicacao <níveis> <quantos controles>: prepara, na foto atual, onde o Apply anota o que vai mudar
+    foto_atual; FOTO_NOVA=0
+    if [[ -n "$FOTO" ]]; then espelha "$FOTO" || return 1; else tira_foto 1 || return 1; fi
+    novo_carimbo "$FOTO/apply-"
+    BK_TMP="$RAIZ_TMP/$FOTO/apply-$CARIMBO"; BK_FIXO="$RAIZ_FIXA/$FOTO/apply-$CARIMBO"
+    if ! { mkdir -m 700 -- "$BK_TMP" "$BK_FIXO" && printf '#armor %s\t%s\t%s\t%s\n' "$VERSAO" "$HOSTNAME" "$1" "$2" | tee "$BK_TMP/manifesto.tsv" >"$BK_FIXO/manifesto.tsv"; }; then
+        rm -rf -- "$BK_TMP" "$BK_FIXO"; return 1
+    fi
     VISTO=()
+}
+nome_aplicacao() { # "Low de 30/12/2026 10:02 (163 controles)"
+    local p n niveis="" lista="" quantos="" quando
+    quando="$(data_do_carimbo "${1##*apply-}")"; p="$(pasta_aplicacao "$1")"
+    [[ -n "$p" ]] || { printf '%s' "${PT:+aplicação de $quando, que não consigo ler}${EN:+run of $quando, which cannot be read}"; return 0; }
+    IFS=$'\t' read -r _ _ lista quantos <"$p/manifesto.tsv" || true
+    for n in ${lista//,/ }; do n="${NIVEL_INGLES[$n]:-$n}"; niveis+="${niveis:+, }${n^}"; done
+    [[ -z "$quantos" ]] || quantos=" ($(conta "$quantos" "${PT:+controle}${EN:+control}" "${PT:+controles}${EN:+controls}"))"
+    printf '%s' "$niveis ${PT:+de}${EN:+of} $quando$quantos"
+}
+nome_foto() { # "Check de 30/12/2026 09:10, adesão 61,0%"
+    local p quando pct="" automatica=0
+    quando="$(data_do_carimbo "$1")"; p="$(pasta_foto "$1")"
+    [[ -f "$p/foto.tsv" ]] || { printf '%s' "${PT:+Backup de $quando, de uma versão anterior}${EN:+Backup of $quando, from an earlier version}"; return 0; }
+    IFS=$'\t' read -r _ _ pct automatica _ <"$p/foto.tsv" || true
+    pct="${pct/null/}"; pct="${pct:+, ${PT:+adesão ${pct/./,}}${EN:+compliance $pct}%}"
+    if [[ "$automatica" == 1 ]]; then printf '%s' "${PT:+Foto tirada pelo Apply de $quando$pct}${EN:+Snapshot taken by Apply on $quando$pct}"
+    else printf '%s' "${PT:+Check de $quando$pct}${EN:+Check of $quando$pct}"; fi
+}
+mostra_volta() { # para onde o Restore volta depois da aplicação que vem aí: quem aplica em camadas precisa saber antes
+    local a abertas
+    foto_atual; echo
+    if [[ -z "$FOTO" ]]; then log_warn "${PT:+Você ainda não rodou o Check. Antes de mudar, tiro a foto da máquina e salvo o backup.}${EN:+You have not run Check yet. Before any change, the snapshot of the machine is taken and the backup is saved.}"; return 0; fi
+    mapfile -t abertas < <(aplicacoes_de "$FOTO")
+    if ((${#abertas[@]} == 0)); then echo "${PT:+Se precisar desfazer, o Restore volta para:}${EN:+If you need to undo, Restore goes back to:} $(nome_foto "$FOTO")."; return 0; fi
+    log_warn "${PT:+O Restore volta para:}${EN:+Restore goes back to:} $(nome_foto "$FOTO")."
+    echo "${PT:+E desfaz junto o que já foi aplicado depois dele:}${EN:+And it also undoes what was already applied after it:}"
+    for a in "${abertas[@]}"; do echo "  $(nome_aplicacao "$a")"; done
+    echo "${PT:+Para poder desfazer só esta camada, cancele, rode o Check e aplique de novo.}${EN:+To be able to undo only this layer, cancel, run Check and apply again.}"
 }
 
 registra() { # registra <tipo> <campos...>; o primeiro estado visto é o que vale
@@ -1505,15 +1655,15 @@ a_journald_rsyslog() { # um arquivo de nome posterior ao nosso venceria: a linha
 }
 
 # =============================================================================
-# Relatório: um arquivo por execução
+# Relatório: um arquivo por dia
 # =============================================================================
 # Um .xlsx é um zip com XML dentro. Precisa do python3; sem ele, ou se algo falhar, as mesmas linhas saem em CSV.
-monta_planilha() { # monta_planilha <linhas.csv> <xlsx> <ação> <idioma> <nomes> <evoluiu> <frase> <níveis pendentes> <rótulo|texto...>
+monta_planilha() { # monta_planilha <linhas.csv> <xlsx> <idioma> <nomes> <evoluiu> <frase> <data> <níveis pendentes> <rótulo|texto...>
     python3 -I - "$@" <<'PLANILHA'
-import csv, datetime, platform, re, sys, zipfile
+import csv, re, sys, zipfile
 from xml.sax.saxutils import escape
 
-origem, destino, acao, idioma, nomes, evoluiu, frase, faltam_opcoes = sys.argv[1:9]
+origem, destino, idioma, nomes, evoluiu, frase, data, faltam_opcoes = sys.argv[1:9]
 sobre = [s.split("|", 1) for s in sys.argv[9:]]
 INGLES = idioma != "pt-BR"
 NOMES = dict(x.split("\t", 1) for x in nomes.splitlines())  # nomes de resultado, parecer e dicas, no idioma da pessoa
@@ -1592,12 +1742,13 @@ ESTILOS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 </cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"""
 NIVEIS = dict(zip(("baixo", "medio", "alto", "critico"), T(("Baixo", "Médio", "Alto", "Crítico"), ("Low", "Medium", "High", "Critical"))))
-ESTILO = {"baixo": 12, "medio": 13, "alto": 14, "critico": 15, "Aplicado": 12, "Restaurado": 17, "Já conforme": 12, "Seria aplicado": 17, "Não aplicado": 14, "Falhou": 15,
+ESTILO = {"baixo": 12, "medio": 13, "alto": 14, "critico": 15, "Aplicado": 12, "Restaurado": 17, "Já conforme": 12, "Não aplicado": 14, "Falhou": 15,
           "Corrigir à mão": 13, "Não se aplica": 16, "Conferir à mão": 16, "Uso observado": 15, "Confirmar antes": 14, "Não verificado": 13, "Nenhum sinal": 12,
           "Sem verificação automática": 16, "Sem risco conhecido": 17}
 PARECERES = ("Uso observado", "Confirmar antes", "Não verificado", "Sem verificação automática", "Nenhum sinal", "Sem risco conhecido")
 # campo: título, largura e, no fim, 1 quando o texto pode passar da altura da linha
 COLUNAS = {
+    "Hora": (T("Hora", "Time"), 9), "Acao": (T("Ação", "Action"), 11),
     "Numero": (T("Número", "Number"), 13), "Impacto": (T("Impacto", "Impact"), 11), "Resultado": (T("Resultado", "Result"), 16), "Parecer": (T("Parecer", "Assessment"), 18),
     "Controle": (T("Controle", "Control"), 50), "ValorAnterior": (T("Como estava", "Before"), 28), "ValorAtual": (T("Como está", "Now"), 28),
     "ValorRecomendado": (T("Valor recomendado", "Recommended value"), 28), "PorQue": (T("Por quê", "Reason"), 40), "RiscoConhecido": (T("O que pode quebrar", "What may break"), 40),
@@ -1606,9 +1757,8 @@ COLUNAS = {
     "NaoVerificado": (T("O que não consegui olhar", "Could not check"), 34)}
 CONTROLES = ("Numero", "Impacto", "Resultado", "Controle", "ValorAtual", "ValorRecomendado", "PorQue", "RiscoConhecido", "Onde", "Secao", "Justificativa")
 PENDENTES = ("Numero", "Impacto", "Resultado", "Controle", "ValorAtual", "ValorRecomendado", "RiscoConhecido", "PorQue")
-MUDANCAS = ("Numero", "Impacto", "Resultado", "Controle", "ValorAnterior", "ValorAtual", "RiscoConhecido", "PorQue", "Onde")
-SIMULACAO = ("Numero", "Impacto", "Resultado", "Controle", "ValorAtual", "ValorRecomendado", "RiscoConhecido", "Onde")
-ANALISE = ("Numero", "Impacto", "Parecer", "Controle", "Evidencia", "RiscoConhecido", "Recomendacao", "Verificado", "NaoVerificado")
+MUDANCAS = ("Numero", "Hora", "Acao", "Impacto", "Resultado", "Controle", "ValorAnterior", "ValorAtual", "RiscoConhecido", "PorQue", "Onde")
+ANALISE = ("Numero", "Impacto", "Parecer", "Resultado", "Controle", "ValorAnterior", "ValorRecomendado", "RiscoConhecido", "Evidencia", "Recomendacao", "NaoVerificado", "Verificado", "Hora")
 ABA = T("Controles", "Controls")
 XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -1683,24 +1833,30 @@ class Resumo:
     def par(self, n, rotulo, estilo_rotulo, texto, estilo):
         self.larga(n, [cel(f"B{n}", estilo_rotulo, rotulo)], "C", estilo, texto, 13 * (int(len(texto) * 1.15 // 92) + 1) + 6)
 
+    def tempo(self, n, estilos, textos, altura):  # uma linha da lista de execuções: B, C a E, F e G, H
+        self.unioes += [f"C{n}:E{n}", f"F{n}:G{n}"]
+        partes = zip(("B", "CDE", "FG", "H"), estilos, textos)
+        self.add(n, [cel(f"{c}{n}", e, t if c == letras[0] else None) for letras, e, t in partes for c in letras], altura)
+
     def fim(self, extra=""):
         unioes = "".join(f'<mergeCell ref="{u}"/>' for u in self.unioes)
         return folha(self.xml, (2.5, 27, 14, 14, 14, 14, 18, 18, 2.5), "003B5C", '<sheetView showGridLines="0" tabSelected="1" workbookViewId="0"/>',
                      f'<mergeCells count="{len(self.unioes)}">{unioes}</mergeCells>{extra}', 1)
 
 
-def adesao(itens, resumos):  # a primeira aba, para quem só vai ler uma página
-    fim, soma = len(itens) + 1, [0, 0, 0]
-    # "subiu de 61,0% para 83,5%": o primeiro número é o de antes. Quando ficou igual, há um só
+def resumo_do_dia(execucoes, resumos, analisadas, itens):  # a primeira aba, para quem só vai ler uma página
+    topo, fim, soma = len(execucoes) + 13, len(itens) + 1, [0, 0, 0]  # as contas ficam abaixo da lista de execuções, que cresce
+    total = topo + 5
+    # "subiu de 61,0% para 83,5%": o primeiro número é o do começo do dia. Quando ficou igual, há um só
     antes = {}
     for x in resumos if evoluiu else []:
         numeros = re.findall(r"([\d.,]+)%", x["Resultado"])
         antes[x["Impacto"]] = float(numeros[0].replace(",", ".")) / 100 if numeros else 0
     col = "H" if evoluiu else "G"  # sem antes e depois, G e H viram uma coluna só
-    r = Resumo(T("Resumo do hardening", "Hardening summary"), f'{itens[0]["Maquina"]}  |  {itens[0]["Baseline"]}  |  {agora}')
+    r = Resumo(T("Relatório do hardening", "Hardening report"), f'{itens[0]["Maquina"]}  |  {itens[0]["Baseline"]}  |  {data}, {T("até as", "as of")} {execucoes[-1]["Hora"]}')
     r.larga(4, [], "B", 27, frase, 46 if len(frase) > 85 else 30)
     linhas = []
-    for n, (nivel, rotulo) in enumerate(NIVEIS.items(), 10):
+    for n, (nivel, rotulo) in enumerate(NIVEIS.items(), topo + 1):
         res = [i["Resultado"] for i in itens if i["Impacto"] == nivel]
         ok, fora = sum(x in ("Aplicado", "Já conforme") for x in res), sum(x in ("Não se aplica", "Conferir à mão") for x in res)
         soma = [soma[0] + len(res), soma[1] + ok, soma[2] + fora]
@@ -1713,47 +1869,80 @@ def adesao(itens, resumos):  # a primeira aba, para quem só vai ler uma página
         celulas += [cel(f"G{n}", 8, antes[nivel])] if evoluiu else []
         celulas += [cel(f"{col}{n}", 8, ok / valem if valem else 0, f"IF(C{n}=F{n},0,D{n}/(C{n}-F{n}))")]
         linhas.append((n, celulas + ([] if evoluiu else [cel(f"H{n}", 8)]), 20))
-    valem = soma[0] - soma[2]
+    valem, n = soma[0] - soma[2], total
     geral = soma[1] / valem if valem else 0
-    celulas = [cel("B14", 23, "Total"), cel("C14", 21, soma[0], "SUM(C10:C13)"), cel("D14", 21, soma[1], "SUM(D10:D13)"), cel("E14", 21, valem - soma[1], "SUM(E10:E13)"), cel("F14", 21, soma[2], "SUM(F10:F13)")]
-    celulas += [cel("G14", 22, antes["todos"])] if evoluiu else []
-    celulas += [cel(f"{col}14", 22, geral, "IF(C14=F14,0,D14/(C14-F14))")]
-    linhas.append((14, celulas + ([] if evoluiu else [cel("H14", 22)]), 22))
+    celulas = [cel(f"B{n}", 23, "Total")] + [cel(f"{c}{n}", 21, v, f"SUM({c}{topo + 1}:{c}{topo + 4})") for c, v in zip("CDEF", (soma[0], soma[1], valem - soma[1], soma[2]))]
+    celulas += [cel(f"G{n}", 22, antes["todos"])] if evoluiu else []
+    celulas += [cel(f"{col}{n}", 22, geral, f"IF(C{n}=F{n},0,D{n}/(C{n}-F{n}))")]
+    linhas.append((n, celulas + ([] if evoluiu else [cel(f"H{n}", 22)]), 22))
     if evoluiu:
-        r.cartoes(T(("COMO ESTAVA", "COMO FICOU", "EVOLUÇÃO, EM PONTOS"), ("BEFORE", "AFTER", "CHANGE, IN POINTS")),
-                  ((9, antes["todos"], "G14"), (9, geral, "H14"), (28, geral - antes["todos"], "H14-G14")))
-        pontas = T(("Como estava", "Como ficou"), ("Before", "After"))
+        r.cartoes(T(("NO COMEÇO DO DIA", "AGORA", "EVOLUÇÃO, EM PONTOS"), ("START OF THE DAY", "NOW", "CHANGE, IN POINTS")),
+                  ((9, antes["todos"], f"G{n}"), (9, geral, f"H{n}"), (28, geral - antes["todos"], f"H{n}-G{n}")))
+        pontas = T(("Como estava", "Como está"), ("Before", "Now"))
     else:
         r.cartoes(T(("ADESÃO À BASELINE", "CONFORMES", "FALTA ATENDER"), ("BASELINE COMPLIANCE", "COMPLIANT", "STILL MISSING")),
-                  ((9, geral, "G14"), (24, soma[1], "D14"), (24, valem - soma[1], "E14")))
+                  ((9, geral, f"G{n}"), (24, soma[1], f"D{n}"), (24, valem - soma[1], f"E{n}")))
         pontas = (T("Adesão", "Compliance"), None)
-        r.unioes += [f"G{n}:H{n}" for n in range(9, 15)]
-    r.secao(8, T("Por nível de impacto", "By impact level"))
+        r.unioes += [f"G{i}:H{i}" for i in range(topo, total + 1)]
+
+    r.secao(8, T("O que foi feito no dia", "What was done during the day"))
+    r.tempo(9, (4, 4, 26, 26), T(("Hora e ação", "O que aconteceu", "Adesão", "Restore volta para"), ("Time and action", "What happened", "Compliance", "Restore goes back to")), 24)
+    for n, e in enumerate(execucoes, 10):
+        textos = (f'{e["Hora"]}  {e["Acao"]}', e["PorQue"], e["Resultado"], e["Backup"])
+        r.tempo(n, (6, 25, 7, 7), textos, 13 * max(int(len(t) * 1.15 // w) + 1 for t, w in zip(textos, (26, 40))) + 8)
+    r.larga(topo - 3, [], "B", 20, T("O Check mede a adesão e salva o backup. O Restore volta ao Check anterior ao Apply e desfaz tudo o que foi aplicado depois dele. "
+                                     "Para poder desfazer só um nível, rode um Check antes de aplicar cada um.",
+                                     "Check measures compliance and saves the backup. Restore goes back to the Check before Apply and undoes everything applied after it. "
+                                     "To be able to undo a single level, run Check before applying each one."), 30)
+
+    r.secao(topo - 1, T("Como a máquina está, por nível de impacto", "How the machine is, by impact level"))
     titulos = T(("Controles", "Conformes", "Falta atender", "Fora da conta"), ("Controls", "Compliant", "Still missing", "Not counted")) + pontas
-    r.add(9, [cel("B9", 4, T("Impacto", "Impact"))] + [cel(f"{c}9", 26, t) for c, t in zip("CDEFGH", titulos)], 24)
+    r.add(topo, [cel(f"B{topo}", 4, T("Impacto", "Impact"))] + [cel(f"{c}{topo}", 26, t) for c, t in zip("CDEFGH", titulos)], 24)
     for x in linhas:
         r.add(*x)
-    r.larga(15, [], "B", 20, T('Impacto é o risco de quebrar algo ao aplicar. "Fora da conta" é o que não existe nesta máquina ou precisa de conferência à mão.',
-                               'Impact is the risk of breaking something when applied. "Not counted" is what does not exist on this machine or needs a manual check.'), 30)
-    r.secao(17, T("O que ainda dá para aplicar", "What can still be applied"))
-    n = 18
+    n = total + 1
+    r.larga(n, [], "B", 20, T('Impacto é o risco de quebrar algo ao aplicar. "Fora da conta" é o que não existe nesta máquina ou precisa de conferência à mão.',
+                              'Impact is the risk of breaking something when applied. "Not counted" is what does not exist on this machine or needs a manual check.'), 30)
+
+    if analisadas:
+        n += 2
+        r.secao(n, T("O que pode quebrar, pelo Analyze", "What may break, from Analyze"))
+        n += 1
+        r.larga(n, [cel(f"B{n}", 4, T("Parecer", "Assessment")), cel(f"C{n}", 26, ABA)], "D", 4, T("O que fazer", "What to do"), 24)
+        for p in PARECERES:
+            n += 1
+            quantos = sum(i["Parecer"] == p for i in analisadas)
+            r.larga(n, [cel(f"B{n}", ESTILO[p], NOMES[p]), cel(f"C{n}", 7, quantos, f"COUNTIF('{T('Análise', 'Analysis')}'!$C$2:$C${len(analisadas) + 1},B{n})")], "D", 25, NOMES["dica " + p], 30)
+        for p, rotulo, opcao in (("Uso observado", T("Deve quebrar, exclua", "Likely to break, exclude"), "--exclude "), ("Confirmar antes", T("Você decide se exclui", "Your call to exclude"), "")):
+            ids = [i["Numero"] for i in analisadas if i["Parecer"] == p and i["Resultado"] != "Aplicado"]  # o que já foi aplicado não precisa mais de sugestão
+            if ids:
+                n += 1
+                r.par(n, rotulo, 6, opcao + ",".join(ids), 18)
+        n += 1
+        r.larga(n, [], "B", 20, T("Nenhum sinal não é garantia: o que só roda no fim do mês pode não aparecer aqui. Faça o piloto antes de expandir.",
+                                  "No sign of use is no guarantee: what only runs at month end may not show up here. Run a pilot before rolling out."), 30)
+
+    n += 2
+    r.secao(n, T("O que ainda dá para aplicar", "What can still be applied"))
+    n += 1
     if faltam_opcoes:
-        r.larga(18, [cel("B18", 4, T("Impacto", "Impact")), cel("C18", 26, T("Pendentes", "Pending"))], "D", 4, T("Comando: aplica só os pendentes do nível", "Command: applies only what is pending in the level"), 24)
+        r.larga(n, [cel(f"B{n}", 4, T("Impacto", "Impact")), cel(f"C{n}", 26, T("Pendentes", "Pending"))], "D", 4, T("Comando: aplica só os pendentes do nível", "Command: applies only what is pending in the level"), 24)
         for f in faltam_opcoes.split("\n"):
             n += 1
             nivel, quantos, comando = f.split("|", 2)
             r.larga(n, [cel(f"B{n}", ESTILO[nivel], NIVEIS[nivel]), cel(f"C{n}", 7, int(quantos))], "D", 18, comando, 32)
     else:
-        r.add(18, [cel("B18", 19, T("Nada pendente.", "Nothing pending."))], 18)
+        r.add(n, [cel(f"B{n}", 19, T("Nada pendente.", "Nothing pending."))], 18)
     n += 2
-    r.secao(n, T("Sobre esta execução", "About this run"))
+    r.secao(n, T("Sobre este relatório", "About this report"))
     for nome, texto in sobre:
         n += 1
         r.par(n, nome, 6, texto, 25)
     n += 2
     r.secao(n, T("Como ler o resultado", "How to read the result"))
-    for nome, texto in (("Já conforme", T("A máquina já atendia ao controle.", "The machine already met the control.")), ("Aplicado", T("Ajustado nesta execução e conferido depois.", "Adjusted in this run and checked afterwards.")),
-                        ("Restaurado", T("Voltou ao valor que estava no backup.", "Back to the value saved in the backup.")), ("Seria aplicado", T("Simulação: mudaria se você aplicasse.", "Simulation: it would change if you applied.")),
+    for nome, texto in (("Já conforme", T("A máquina já atendia ao controle.", "The machine already met the control.")),
+                        ("Aplicado", T("Ajustado hoje pelo ArmorL, e continua valendo na última leitura.", "Adjusted today by ArmorL, and still in effect at the last reading.")),
+                        ("Restaurado", T("Voltou ao valor que estava no backup.", "Back to the value saved in the backup.")),
                         ("Não aplicado", T("Ainda não atende. A aba Pendentes diz o motivo.", "Not met yet. The Pending sheet gives the reason.")),
                         ("Falhou", T("Tentei e não ficou. O motivo está na coluna Por quê e no execution.log.", "Tried, but it did not stay. The reason is in the Reason column and in execution.log.")),
                         ("Não se aplica", T("O recurso não existe nesta máquina.", "The feature does not exist on this machine.")),
@@ -1762,45 +1951,22 @@ def adesao(itens, resumos):  # a primeira aba, para quem só vai ler uma página
         if any(i["Resultado"] == nome for i in itens):
             n += 1
             r.par(n, NOMES[nome], ESTILO[nome], texto, 25)
-    return r.fim(f'<conditionalFormatting sqref="{col}10:{col}14"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="num" val="0"/><cfvo type="num" val="1"/><color rgb="FF8CC6E0"/></dataBar></cfRule></conditionalFormatting>')
+    return r.fim(f'<conditionalFormatting sqref="{col}{topo + 1}:{col}{total}"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="num" val="0"/><cfvo type="num" val="1"/><color rgb="FF8CC6E0"/></dataBar></cfRule></conditionalFormatting>')
 
 
-def analise(itens):
-    fim = len(itens) + 1
-    r = Resumo(T("O que pode quebrar nesta máquina", "What may break on this machine"), f'{platform.node()}  |  {itens[0]["Baseline"] + "  |  " if itens else ""}{agora}')
-    quantos = {p: sum(i["Parecer"] == p for i in itens) for p in PARECERES}
-    r.cartoes(T(("USO OBSERVADO", "CONFIRMAR ANTES", "NÃO VERIFICADO"), ("USAGE FOUND", "CONFIRM FIRST", "NOT CHECKED")), [(24, quantos[p], f"C{n}") for n, p in enumerate(PARECERES[:3], 10)])
-    r.secao(8, T("Parecer dos controles pendentes", "Assessment of the pending controls"))
-    r.larga(9, [cel("B9", 4, T("Parecer", "Assessment")), cel("C9", 26, ABA)], "D", 4, T("O que fazer", "What to do"), 24)
-    for n, p in enumerate(PARECERES, 10):
-        r.larga(n, [cel(f"B{n}", ESTILO[p], NOMES[p]), cel(f"C{n}", 7, quantos[p], f"COUNTIF('{T('Análise', 'Analysis')}'!$C$2:$C${fim},B{n})")], "D", 25, NOMES["dica " + p], 30)
-    r.secao(17, T("Sugestão e dados da execução", "Suggestion and run data"))
-    for n, (nome, texto) in enumerate(sobre, 18):
-        r.par(n, nome, 6, texto, 18 if "xclu" in nome else 25)
-    n += 2
-    r.larga(n, [], "B", 20, T("Nenhum sinal não é garantia: o que só roda no fim do mês pode não aparecer aqui. Faça o piloto antes de expandir.",
-                              "No sign of use is no guarantee: what only runs at month end may not show up here. Run a pilot before rolling out."), 30)
-    return r.fim()
-
-
-agora = datetime.datetime.now().strftime(T("%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M"))
 with open(origem, encoding="utf-8", newline="") as f:
-    lidas = list(csv.DictReader(f, delimiter=";"))
-if acao == "analyze":
-    abas = {T("Resumo", "Summary"): analise(lidas), T("Análise", "Analysis"): tabela(sorted(lidas, key=lambda i: PARECERES.index(i["Parecer"])), ANALISE, "FA9917")}
-else:
-    itens = [i for i in lidas if i["Numero"] != "RESUMO"]
-
-    def ordenados(*resultados):
-        return [i for nivel in NIVEIS for i in itens if i["Impacto"] == nivel and i["Resultado"] in resultados]
-    mudaram = ordenados("Aplicado", "Restaurado", "Seria aplicado", "Falhou")
-    abas = {T("Resumo", "Summary"): adesao(itens, [i for i in lidas if i["Numero"] == "RESUMO"])}
-    if acao == "simulate":
-        abas[T("O que mudaria", "What would change")] = tabela(mudaram, SIMULACAO, "6CB33F", T("Nada mudaria.", "Nothing would change."))
-    elif evoluiu:
-        abas[T("O que mudou", "What changed")] = tabela(mudaram, MUDANCAS, "6CB33F", T("Nada mudou.", "Nothing changed."))
-    abas[T("Pendentes", "Pending")] = tabela(ordenados("Não aplicado", "Seria aplicado", "Falhou", "Corrigir à mão", "Restaurado"), PENDENTES, "FA9917", T("Nada pendente.", "Nothing pending."))
-    abas[ABA] = tabela(itens, CONTROLES, "0078AC")
+    lidas = {}
+    for x in csv.DictReader(f, delimiter=";"):
+        lidas.setdefault(x["Aba"], []).append(x)
+itens, mudancas, analisadas = lidas["Controles"], lidas.get("Mudanças", []), lidas.get("Análise", [])
+faltam = [i for nivel in NIVEIS for i in itens if i["Impacto"] == nivel and i["Resultado"] in ("Não aplicado", "Falhou", "Corrigir à mão", "Restaurado")]
+abas = {T("Resumo", "Summary"): resumo_do_dia(lidas["Execuções"], lidas["Resumo"], analisadas, itens)}
+if mudancas:
+    abas[T("Mudanças", "Changes")] = tabela(mudancas, MUDANCAS, "6CB33F")
+if analisadas:
+    abas[T("Análise", "Analysis")] = tabela(analisadas, ANALISE, "FA9917")
+abas[T("Pendentes", "Pending")] = tabela(faltam, PENDENTES, "FA9917", T("Nada pendente.", "Nothing pending."))
+abas[ABA] = tabela(itens, CONTROLES, "0078AC")
 n = range(1, len(abas) + 1)
 partes = {
     "[Content_Types].xml": f'{XML}<Types xmlns="{PAC}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
@@ -1824,29 +1990,251 @@ linha_csv() { # campos entre aspas, separados por ponto e vírgula
     for c in "$@"; do c="${c//$'\n'/ }"; saida+="${saida:+;}\"${c//\"/\"\"}\""; done
     printf '%s\n' "$saida"
 }
-# A função das linhas é chamada com "interno", para o Excel, ou com "exibido", para o CSV que a pessoa vai abrir:
-# muda o nome das colunas, do nível e do resultado.
-salva_relatorio() { # salva_relatorio <função das linhas> <nome sem extensão> <evoluiu> <frase> <níveis pendentes> <rótulo|texto...>
-    local linhas="$1" destino="$RAIZ_FIXA/$2.xlsx" evoluiu="$3" frase="$4" restam="$5" nomes="" k erro=""
+# --- relatório do dia ---
+# Cada execução deixa um bloco em historico/<dia>.txt, e o relatório do dia é refeito a partir deles: um .xlsx não
+# aceita acréscimo. Situação, resultado e ação ficam em código; títulos e textos vêm da tabela de controles.
+#   E  a execução      R  a adesão de cada nível, antes e agora      C  a situação de cada controle
+#   M  o que mudou     A  o parecer do Analyze                       F  o fim: bloco sem ele foi cortado e não conta
+# Os campos são separados pelo caractere 31, que não aparece em texto: o read juntaria tabulações seguidas.
+bloco() { local c saida=""; for c in "$@"; do saida+="${c//[[:cntrl:]]/ }"$'\037'; done; printf '%s\n' "${saida%?}"; }
+conta() { if (($1 == 1)); then printf '%s %s' "$1" "$2"; else printf '%s %s' "$1" "$3"; fi; } # conta <número> <um> <vários>
+valor_lido() { # valor_lido <situação> <achado>: define LIDO, o que mostrar como valor do controle
+    LIDO="${2%; }"; [[ -n "$LIDO" || "$1" != conforme ]] || LIDO="${PT:+conforme o recomendado}${EN:+as recommended}"
+}
+guarda_execucao() { # guarda_execucao [1 quando parou no meio, sem saber como a máquina ficou]
+    local id n antes LIDO ONDE VALOR ok="" tot="" parou="${1:-}"
+    NO_HISTORICO=1
+    [[ -d "$RAIZ_FIXA/historico" ]] || mkdir -m 700 -- "$RAIZ_FIXA/historico" || return 1
+    {
+        echo # um bloco anterior cortado não pode emendar com este
+        bloco E "$HOSTNAME" "$HORA" "$ACAO" "$ESCOLHIDO" "$DE_FORA" "$DIAS" "${SAIDA[backup]}" "$FOTO_NOVA" "$parou" "${SAIDA[falhas]}"
+        if [[ -z "$parou" ]]; then
+            for n in todos "${NIVEIS[@]}"; do
+                [[ -z "$EVOLUIU" ]] || { adesao "$n" ANTES; ok="$AD_OK"; tot="$AD_TOT"; }
+                adesao "$n" SITUACAO; bloco R "$n" "$ok" "$tot" "$AD_OK" "$AD_TOT"
+            done
+            for id in "${TODOS[@]}"; do bloco C "$id" "${SITUACAO[$id]}" "${ACHADO[$id]}"; done
+            for n in "${NIVEIS[@]}"; do for id in "${TODOS[@]}"; do
+                [[ "${NIVEL[$id]}" == "$n" && -n "${FEITO[$id]:-}" ]] || continue
+                valor_lido "${ANTES[$id]}" "${ACHADO_ANTES[$id]}"; antes="$LIDO"
+                valor_lido "${SITUACAO[$id]}" "${ACHADO[$id]}"
+                [[ "${FEITO[$id]}" != Aplicado* ]] || { descreve "${TIPO[$id]}" "${ARGS[$id]}"; LIDO="$VALOR"; }
+                bloco M "$id" "${FEITO[$id]%%|*}" "$antes" "$LIDO" "${FEITO[$id]#*|}"
+            done; done
+            for id in "${TODOS[@]}"; do [[ -z "${PARECER[$id]:-}" ]] || bloco A "$id" "${PARECER[$id]}" "${ACHADO[$id]%; }" "${EVIDENCIA[$id]}" "${SEM_LER[$id]}" "${LIMITES[$id]}"; done
+        fi
+        bloco F
+    } >>"$RAIZ_FIXA/historico/$DIA.txt"
+}
+
+texto_execucao() { # o que aconteceu, em uma linha; usa as variáveis de le_dia
+    local sem_falha="${PT:+nenhuma falha}${EN:+no failures}"
+    ((falhas == 0)) || sem_falha="${PT:+$falhas com falha}${EN:+$falhas failed}"
+    if [[ -n "$parou" ]]; then printf '%s' "${PT:+Parou no meio. Rode o Check para ver como ficou; para desfazer, use o Restore.}${EN:+Stopped halfway. Run Check to see how it was left; to undo it, use Restore.}"; return 0; fi
+    case "$acao" in
+        check) if ((nova)); then printf '%s' "${PT:+Foto e backup $foto}${EN:+Snapshot and backup $foto}"; else printf '%s' "${PT:+Nada mudou desde o backup $foto}${EN:+Nothing changed since backup $foto}"; fi ;;
+        analyze) printf '%s, %s, %s' "$(conta "$olhados" "${PT:+mudaria}${EN:+would change}" "${PT:+mudariam}${EN:+would change}")" \
+            "$(conta "$quebram" "${PT:+deve quebrar algo}${EN:+likely to break something}" "${PT:+devem quebrar algo}${EN:+likely to break something}")" "$duvidas ${PT:+a confirmar}${EN:+to confirm}" ;;
+        apply)
+            if ((feitos + falhas == 0)); then printf '%s' "${PT:+Nada a aplicar na seleção}${EN:+Nothing to apply in the selection}"; return 0; fi
+            printf '%s, %s' "$(conta "$feitos" "${PT:+aplicado}${EN:+applied}" "${PT:+aplicados}${EN:+applied}")" "$sem_falha"
+            ((de_fora == 0)) || printf ', %s' "$de_fora ${PT:+de fora}${EN:+left out}"
+            ((!nova)) || printf '%s' "${PT:+. Sem Check antes, a foto foi tirada na hora}${EN:+. With no Check before, the snapshot was taken on the spot}" ;;
+        restore) printf '%s, %s' "$(conta "$feitos" "${PT:+voltou ao que era}${EN:+went back to what it was}" "${PT:+voltaram ao que eram}${EN:+went back to what they were}")" "$sem_falha" ;;
+    esac
+}
+le_dia() { # le_dia <dia>: enche as variáveis D_* de salva_dia; falha quando nenhuma execução do dia leu a máquina
+    local t a b c d e f g h i j n=-1 id pct hora="" acao="" foto="" nova=0 parou="" falhas=0 feitos=0 olhados=0 quebram=0 duvidas=0 de_fora=0
+    while IFS=$'\037' read -r t a b c d e f g h i j; do
+        case "$t" in
+            E)  n=$((n + 1)); hora="$b"; acao="$c"; foto="$g"; nova="${h:-0}"; parou="$i"; falhas="${j:-0}"; feitos=0; olhados=0; quebram=0; duvidas=0; de_fora=0
+                D_HORA[n]="$hora"; D_ACAO[n]="${acao^}${d:+ $d}"; D_ADESAO[n]="-"; D_VOLTA[n]="-"
+                [[ "$acao" != apply || -z "$foto" ]] || D_VOLTA[n]="$foto"
+                [[ "$acao" != analyze ]] || D_DIAS="$f"
+                for id in ${e//,/ }; do
+                    de_fora=$((de_fora + 1)); D_EXCLUIDO[$id]="$hora"
+                    # Vale a última decisão: quem deixou de fora depois não quer mais saber da falha ou da volta de antes
+                    [[ "${D_MUDOU[$id]:-Aplicado}" == Aplicado* ]] || unset "D_MUDOU[$id]"
+                done ;;
+            R)  [[ -n "$a" && "$b$c$d$e" =~ ^[0-9]+$ ]] || continue
+                D_INICIO[$a]="${D_INICIO[$a]:-${b:-$d} ${c:-$e}}"; D_FIM[$a]="$d $e"
+                [[ "$a" == todos ]] || continue
+                texto_adesao "$d" "$e"; [[ "$AD_PCT" != null ]] || continue
+                D_ADESAO[n]="$AD_VISTO"
+                [[ -n "$b" ]] || continue
+                pct="$AD_VISTO"; texto_adesao "$b" "$c"; D_ADESAO[n]="$AD_VISTO → $pct" ;;
+            C)  [[ -n "$a" ]] || continue
+                D_SITUACAO[$a]="$b"; D_ACHADO[$a]="$c"; D_FOTO="$foto"; D_LEITURA="$hora" ;;
+            M)  [[ -n "$a" && -n "$b" && -n "${TIPO[$a]:-}" ]] || continue
+                D_MUDOU[$a]="$b"$'\037'"$hora"$'\037'"$e"; D_SOMA[$b]=$((${D_SOMA[$b]:-0} + 1)); [[ "$b" == Falhou ]] || feitos=$((feitos + 1))
+                D_MUDANCAS+=("$a"$'\037'"$hora"$'\037'"${acao^}"$'\037'"$b"$'\037'"$c"$'\037'"$d"$'\037'"$e"$'\037'"$foto") ;;
+            A)  [[ -n "$a" && -n "${TIPO[$a]:-}" ]] || continue
+                D_ANALISE[$a]="$hora"$'\037'"$b"$'\037'"$c"$'\037'"$d"$'\037'"$e"$'\037'"$f"; olhados=$((olhados + 1))
+                case "$b" in Uso*) quebram=$((quebram + 1)) ;; Confirmar*) duvidas=$((duvidas + 1)) ;; esac ;;
+            F)  D_TEXTO[n]="$(texto_execucao)" ;;
+        esac
+    done < <(awk -F'\037' -v m="$HOSTNAME" '$1 == "E" {b = ""; vale = ($2 == m)} vale {b = b $0 "\n"} $1 == "F" {if (vale) printf "%s", b; vale = 0}' "$RAIZ_FIXA/historico/$1.txt")
+    ((${#D_SITUACAO[@]}))
+}
+
+resultados_do_dia() { # define D_RESULTADO e D_PORQUE de cada controle, pela última leitura do dia
+    local id res hora porque n
+    for id in "${TODOS[@]}"; do
+        res=""; hora=""; porque=""; n="${NIVEL[$id]}"
+        IFS=$'\037' read -r res hora porque <<<"${D_MUDOU[$id]:-}" || true
+        case "${D_SITUACAO[$id]:-}" in
+            "") continue ;; # controle que não existia na versão que leu a máquina
+            conforme)
+                if [[ "$res" == Aplicado ]]; then porque="${PT:+Aplicado às $hora.}${EN:+Applied at $hora.} $porque"
+                else res="Já conforme"; porque="${PT:+O controle $id já era atendido.}${EN:+Control $id was already met.}"; fi ;;
+            pendente)
+                case "$res" in
+                    Falhou | Restaurado) porque="$hora: $porque" ;;
+                    Aplicado) res="Não aplicado"; porque="${PT:+Foi aplicado às $hora, mas não ficou. Outra ferramenta ou arquivo pode mandar neste item, como Ansible, Landscape ou cloud-init.}${EN:+It was applied at $hora, but it did not stay. Another tool or file may control this item, such as Ansible, Landscape or cloud-init.}" ;;
+                    *) res="Não aplicado"
+                        if [[ -n "${D_EXCLUIDO[$id]:-}" ]]; then porque="${PT:+Excluído por quem executou às ${D_EXCLUIDO[$id]}, com --exclude ou sem marcar no modo interativo.}${EN:+Excluded by whoever ran it at ${D_EXCLUIDO[$id]}, with --exclude or by not selecting it in interactive mode.}"
+                        else porque="${PT:+Pendente: não atende ao valor recomendado (nível $n).}${EN:+Pending: it does not meet the recommended value (${NOMES[$n]} level).}"; fi ;;
+                esac ;;
+            manual) res="Conferir à mão"; porque="${PT:+O ArmorL não sabe conferir este.}${EN:+ArmorL cannot check this one.} ${MOTIVO[$id]}" ;;
+            "a mao") res="Corrigir à mão"; porque="${PT:+O ArmorL confere, mas não corrige sozinho. Como resolver:}${EN:+ArmorL checks it but does not fix it by itself. How to fix:} ${MOTIVO[$id]}" ;;
+            *) res="Não se aplica"; porque="${PT:+O recurso não existe nesta máquina.}${EN:+The feature does not exist on this machine.}" ;;
+        esac
+        D_RESULTADO[$id]="$res"; D_PORQUE[$id]="$porque"
+    done
+}
+
+# As linhas do relatório, com a coluna Aba dizendo de qual aba é cada uma. "interno" é para montar o Excel; "exibido"
+# é o CSV que a pessoa vai abrir, com o nome das colunas, do nível e do resultado no idioma dela.
+linhas_do_dia() { # linhas_do_dia <interno|exibido>
+    local modo="$1" n id i p a b ONDE VALOR LIDO campos=(Aba Data Hora Maquina Baseline Acao Numero Secao Controle Impacto Resultado Parecer Onde ValorAnterior ValorAtual ValorRecomendado PorQue Evidencia Verificado NaoVerificado Recomendacao RiscoConhecido Justificativa Backup)
+    local -A K=()
+    emite() { # emite <aba> [controle]: a linha com o que está em K e o que a tabela diz do controle
+        local c v valores=()
+        K[Aba]="$1"; K[Data]="$D_DIA"; K[Maquina]="$HOSTNAME"; K[Baseline]="$BASELINE"
+        if [[ -n "${2:-}" ]]; then
+            descreve "${TIPO[$2]}" "${ARGS[$2]}"
+            K[Numero]="$2"; K[Secao]="${SECAO[$2]}"; K[Controle]="${TITULO[$2]}"; K[Impacto]="${NIVEL[$2]}"; K[Onde]="$ONDE"; K[ValorRecomendado]="$VALOR"; K[Justificativa]="${JUSTIFICATIVA[$2]}"
+            # Sem a_* o motivo da tabela não é risco: é como resolver
+            ! declare -F "a_${TIPO[$2]}" >/dev/null || K[RiscoConhecido]="${MOTIVO[$2]}"
+            [[ "$1" != Controles || "${K[Resultado]}" != Aplicado ]] || K[ValorAtual]="$VALOR"
+        fi
+        for c in "${campos[@]}"; do
+            v="${K[$c]:-}"
+            [[ "$modo" == interno || -z "$v" || " Aba Numero Impacto Resultado Parecer " != *" $c "* ]] || v="${NOMES[$v]:-$v}"
+            valores+=("$v")
+        done
+        linha_csv "${valores[@]}"; K=()
+    }
+    if [[ "$modo" == interno || -n "$PT" ]]; then (IFS=';'; echo "${campos[*]}")
+    else echo 'Sheet;Date;Time;Machine;Baseline;Action;Number;Section;Control;Impact;Result;Assessment;Where;ValueBefore;ValueNow;RecommendedValue;Reason;Evidence;Checked;NotChecked;Recommendation;KnownRisk;Rationale;Backup'; fi
+    for n in todos "${NIVEIS[@]}"; do
+        read -r a b <<<"${D_FIM[$n]:-0 0}"; texto_adesao "$a" "$b"; K[Resultado]="$AD_TEXTO"
+        # shellcheck disable=SC2086 # são dois números separados por espaço
+        [[ -z "$D_EVOLUIU" ]] || { texto_evolucao ${D_INICIO[$n]:-0 0} "$a" "$b"; K[Resultado]="$EVOLUCAO"; }
+        K[Numero]=RESUMO; K[Controle]="${PT:+Adesão à baseline}${EN:+Baseline compliance}"; K[Impacto]="$n"; emite Resumo
+    done
+    for i in "${!D_HORA[@]}"; do
+        K[Hora]="${D_HORA[$i]}"; K[Acao]="${D_ACAO[$i]}"; K[PorQue]="${D_TEXTO[$i]}"; K[Resultado]="${D_ADESAO[$i]}"; K[Backup]="${D_VOLTA[$i]}"; emite Execuções
+    done
+    for i in "${D_MUDANCAS[@]}"; do
+        IFS=$'\037' read -r id 'K[Hora]' 'K[Acao]' 'K[Resultado]' 'K[ValorAnterior]' 'K[ValorAtual]' 'K[PorQue]' 'K[Backup]' <<<"$i"
+        emite Mudanças "$id"
+    done
+    for p in "Uso observado" "Confirmar antes" "Não verificado" "Sem verificação automática" "Nenhum sinal" "Sem risco conhecido"; do
+        for id in "${TODOS[@]}"; do
+            [[ "${D_ANALISE[$id]:-}" == *$'\037'"$p"$'\037'* ]] || continue
+            IFS=$'\037' read -r 'K[Hora]' 'K[Parecer]' 'K[ValorAnterior]' 'K[Evidencia]' 'K[NaoVerificado]' 'K[Verificado]' <<<"${D_ANALISE[$id]}"
+            K[Resultado]="${D_RESULTADO[$id]:-}"; K[Recomendacao]="${DICAS[$p]}"; emite Análise "$id"
+        done
+    done
+    for id in "${TODOS[@]}"; do
+        [[ -n "${D_RESULTADO[$id]:-}" ]] || continue
+        valor_lido "${D_SITUACAO[$id]}" "${D_ACHADO[$id]}"
+        K[Hora]="$D_LEITURA"; K[Resultado]="${D_RESULTADO[$id]}"; K[ValorAtual]="$LIDO"; K[PorQue]="${D_PORQUE[$id]}"; K[Backup]="$D_FOTO"; emite Controles "$id"
+    done
+}
+
+troca_arquivo() { # troca_arquivo <novo> <destino>: de uma vez só, e quem está com o antigo aberto continua com ele inteiro
+    local ao_lado; ao_lado="$(mktemp -- "$2.XXXXXX")" || return 1
+    if cat -- "$1" >"$ao_lado" && mv -fT -- "$ao_lado" "$2"; then return 0; fi
+    unlink "$ao_lado"; return 1
+}
+soma_na_frase() { # soma_na_frase <quantos> <um> <vários>: "6 controles aplicados, 3 restaurados", em partes
+    if (($1 == 0)); then return 0; fi
+    if [[ -n "$partes" ]]; then partes+=", $(conta "$@")"; else partes="$(conta "$1" "${PT:+controle}${EN:+control} $2" "${PT:+controles}${EN:+controls} $3")"; fi
+}
+salva_dia() { # salva_dia <dia>: refaz o relatório de um dia e define ARQUIVO_DIA. Devolve 2 quando não há o que mostrar
+    local D_DIA="$1" D_DIAS="" D_FOTO="" D_LEITURA="" D_EVOLUIU="" D_HORA=() D_ACAO=() D_TEXTO=() D_ADESAO=() D_VOLTA=() D_MUDANCAS=()
+    local -A D_SITUACAO=() D_ACHADO=() D_RESULTADO=() D_PORQUE=() D_INICIO=() D_FIM=() D_MUDOU=() D_EXCLUIDO=() D_ANALISE=() D_SOMA=()
+    local id n q k r data frase partes="" restam="" nomes="" erro="" novo="$TRABALHO/relatorio" nome="$HOSTNAME-${1:8:2}-${1:5:2}-${1:0:4}" sobre=()
     local codigo=XLSX_FAILED motivo="${PT:+Não consegui montar o Excel.}${EN:+Could not build the Excel file.}" solucao="${PT:+O CSV tem as mesmas linhas. Se repetir, abra uma issue no projeto com este erro.}${EN:+The CSV has the same rows. If it repeats, open an issue in the project with this error.}"
-    shift 5
+    le_dia "$1" || return 2
+    resultados_do_dia
+    data="${PT:+${1:8:2}/${1:5:2}/${1:0:4}}${EN:+$1}"
+    # shellcheck disable=SC2086 # são dois números separados por espaço, duas vezes
+    texto_evolucao ${D_INICIO[todos]:-0 0} ${D_FIM[todos]:-0 0}
+    if ((${#D_MUDANCAS[@]})) || [[ "$AD_ANTES" != "$AD_PCT" ]]; then
+        D_EVOLUIU=1
+        soma_na_frase "${D_SOMA[Aplicado]:-0}" "${PT:+aplicado}${EN:+applied}" "${PT:+aplicados}${EN:+applied}"
+        soma_na_frase "${D_SOMA[Falhou]:-0}" "${PT:+com falha}${EN:+failed}" "${PT:+com falha}${EN:+failed}"
+        soma_na_frase "${D_SOMA[Restaurado]:-0}" "${PT:+restaurado}${EN:+restored}" "${PT:+restaurados}${EN:+restored}"
+        frase="${PT:+Em $data: ${partes:+$partes. }A adesão à baseline $EVOLUCAO.}${EN:+On $data: ${partes:+$partes. }Baseline compliance $EVOLUCAO.}"
+    else frase="${PT:+Foto da máquina em $data: a adesão à baseline é de $AD_TEXTO.}${EN:+Snapshot of the machine on $data: baseline compliance is $AD_TEXTO.}"; fi
+    for n in "${NIVEIS[@]}"; do
+        q=0; for id in "${TODOS[@]}"; do [[ "${NIVEL[$id]}" != "$n" || "${D_SITUACAO[$id]:-}" != pendente ]] || q=$((q + 1)); done
+        ((q == 0)) || restam+="${restam:+$'\n'}$n|$q|$(comando) --action apply --level ${NIVEL_INGLES[$n]}"
+    done
+    sobre=("${PT:+Máquina}${EN:+Machine}|$HOSTNAME, $SISTEMA" "Baseline|${PT:+Hardening customizado, com base no CIS}${EN:+Customized hardening, based on CIS}")
+    [[ -z "$D_DIAS" ]] || sobre+=("${PT:+Logs do Analyze|últimos $D_DIAS dia(s)}${EN:+Analyze logs|last $D_DIAS day(s)}")
+    sobre+=("${PT:+Versão|ArmorL $VERSAO, em homologação: uso em produção ainda não validado}${EN:+Version|ArmorL $VERSAO, under testing: not validated for production use yet}")
+
     for k in "${!NOMES[@]}"; do nomes+="$k"$'\t'"${NOMES[$k]}"$'\n'; done
     for k in "${!DICAS[@]}"; do nomes+="dica $k"$'\t'"${DICAS[$k]}"$'\n'; done
-    "$linhas" interno >"$TRABALHO/linhas.csv"
+    linhas_do_dia interno >"$TRABALHO/linhas.csv" || return 1
     if ! tem python3; then
         codigo=PYTHON_MISSING; erro="python3"
         motivo="${PT:+Sem o python3 não monto o Excel.}${EN:+Without python3 the Excel file cannot be built.}"; solucao="${PT:+Instale com sudo apt install python3.}${EN:+Install it with sudo apt install python3.}"
-    elif erro="$(monta_planilha "$TRABALHO/linhas.csv" "$destino" "$ACAO" "$IDIOMA" "$nomes" "$evoluiu" "$frase" "$restam" "$@" 2>&1)"; then erro=""
+    elif erro="$(monta_planilha "$TRABALHO/linhas.csv" "$novo" "$IDIOMA" "$nomes" "$D_EVOLUIU" "$frase" "$data" "$restam" "${sobre[@]}" 2>&1)"; then erro=""
     else erro="${erro##*$'\n'}"; erro="${erro:-python3}"; fi
-    if [[ -n "$erro" ]]; then
-        rm -f -- "$destino"; destino="${destino%.xlsx}.csv"
-        { printf '\xef\xbb\xbf'; "$linhas" exibido; } >"$destino" # o Excel precisa dessa marca para mostrar os acentos
-        log_warn "$motivo ${PT:+O relatório saiu em CSV.}${EN:+The report was saved as CSV.} $solucao ($erro)"
-        registro REPORT aviso "$motivo ${PT:+O relatório saiu em CSV.}${EN:+The report was saved as CSV.}" result failure error "$codigo" reason "$motivo" fix "$solucao" where salva_relatorio detail "$erro"
+    if [[ -z "$erro" ]]; then nome+=".xlsx"
+    else
+        nome+=".csv"
+        { printf '\xef\xbb\xbf'; linhas_do_dia exibido; } >"$novo" || return 1 # o Excel precisa dessa marca para mostrar os acentos
     fi
-    cp -- "$destino" "$RAIZ_TMP/" || true
-    SAIDA[relatorio]="$destino"
-    echo "${PT:+Relatório:}${EN:+Report:} $destino"
+    ARQUIVO_DIA="$RAIZ_FIXA/$nome"
+    troca_arquivo "$novo" "$ARQUIVO_DIA" || return 1
+    troca_arquivo "$novo" "$RAIZ_TMP/$nome" || true
+    if [[ -z "$erro" ]]; then # o CSV de uma tentativa anterior do mesmo dia ficou para trás
+        for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do [[ ! -f "$r/${nome%.xlsx}.csv" ]] || unlink "$r/${nome%.xlsx}.csv"; done
+        return 0
+    fi
+    log_warn "$motivo ${PT:+O relatório saiu em CSV.}${EN:+The report was saved as CSV.} $solucao ($erro)"
+    registro REPORT aviso "$motivo ${PT:+O relatório saiu em CSV.}${EN:+The report was saved as CSV.}" result failure error "$codigo" reason "$motivo" fix "$solucao" where salva_dia detail "$erro"
+}
+limpa_historico() { # dia que já passou: se o relatório dele ficou para trás, atualiza. Depois o histórico sai
+    local f dia doc rc ARQUIVO_DIA
+    for f in "$RAIZ_FIXA"/historico/*.txt; do
+        dia="${f##*/}"; dia="${dia%.txt}"
+        [[ "$dia" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$dia" < "$DIA" ]] || continue
+        doc="$RAIZ_FIXA/$HOSTNAME-${dia:8:2}-${dia:5:2}-${dia:0:4}"; rc=0
+        [[ ! ("$f" -nt "$doc.xlsx" && "$f" -nt "$doc.csv") ]] || salva_dia "$dia" || rc=$?
+        ((rc == 1)) || unlink "$f"
+    done
+}
+fecha_relatorio() { # guarda a execução e atualiza o relatório. Problema aqui não pode fazer uma aplicação certa parecer que falhou
+    local rc=0 guardou=1 CODIGO PORQUE SOLUCAO DETALHE_ERRO ARQUIVO_DIA="" texto
+    { guarda_execucao || guardou=0; limpa_historico || true; salva_dia "$DIA" || rc=$?; } 2>"$TRABALHO/erro"
+    if ((guardou && rc == 0)); then
+        SAIDA[relatorio]="$ARQUIVO_DIA"; echo "${PT:+Relatório do dia:}${EN:+Report of the day:} $ARQUIVO_DIA"; return 0
+    fi
+    explica "$(<"$TRABALHO/erro")"
+    [[ "$CODIGO" != APPLY_FAILED && "$CODIGO" != NOT_FOUND ]] || { CODIGO=REPORT_NOT_SAVED; PORQUE="${PT:+O sistema não deixou gravar o arquivo.}${EN:+The system did not let the file be written.}"; }
+    texto="${PT:+O relatório do dia não foi atualizado.}${EN:+The report of the day was not updated.} $PORQUE"
+    if ((guardou)); then SOLUCAO="${PT:+Nada se perdeu: esta execução está guardada e entra no relatório na próxima vez que o ArmorL rodar.}${EN:+Nothing was lost: this run is saved and will be added to the report the next time ArmorL runs.}"
+    else SOLUCAO="${PT:+Esta execução ficou só no execution.log. Veja se $RAIZ_FIXA tem espaço e aceita gravação.}${EN:+This run is only in execution.log. Check whether $RAIZ_FIXA has space and accepts writes.}"; fi
+    log_warn "$texto $SOLUCAO${DETALHE_ERRO:+ ($DETALHE_ERRO)}"
+    MENSAGENS+=("$CODIGO: $texto $SOLUCAO")
+    registro REPORT aviso "$texto" result failure error "$CODIGO" reason "$PORQUE" fix "$SOLUCAO" where fecha_relatorio detail "$DETALHE_ERRO"
 }
 
 # =============================================================================
@@ -1985,25 +2373,16 @@ declare -rA DICAS=(
     ["Nenhum sinal"]="${PT:+Nada nesta máquina, no que deu para ver. O piloto confirma.}${EN:+Nothing on this machine, as far as could be seen. The pilot confirms it.}"
     ["Sem verificação automática"]="${PT:+O script não sabe verificar. Leia o risco conhecido e decida.}${EN:+The script cannot check it. Read the known risk and decide.}"
     ["Sem risco conhecido"]="${PT:+Pode aplicar.}${EN:+It can be applied.}")
-linhas_analise() { # linhas_analise <interno|exibido>; usa as variáveis de analisa
-    local id quando n p; quando="$(date +%FT%T)"
-    if [[ "$1" == interno || -n "$PT" ]]; then echo 'Data;Maquina;Baseline;Numero;Controle;Impacto;Parecer;Evidencia;NaoVerificado;Verificado;RiscoConhecido;Recomendacao'
-    else echo 'Date;Machine;Baseline;Number;Control;Impact;Assessment;Evidence;NotChecked;Checked;KnownRisk;Recommendation'; fi
-    for id in "${ids[@]}"; do
-        n="${NIVEL[$id]}"; p="${parecer[$id]}"; [[ "$1" == interno ]] || { n="${NOMES[$n]}"; p="${NOMES[$p]}"; }
-        linha_csv "$quando" "$HOSTNAME" "$BASELINE" "$id" "${TITULO[$id]}" "$n" "$p" "${evid[$id]}" "${falha[$id]}" "${limpo[$id]}" "${MOTIVO[$id]}" "${DICAS[${parecer[$id]}]}"
-    done
-}
-analisa() { # um parecer por controle pendente e as listas para --exclude; quem decide é o analista
+analisa() { # o que pode quebrar: um parecer por controle pendente e as listas para --exclude; quem decide é o analista
     local id chave rc n q SINAL="" usados="" duvidas="" ids=() qtd_usados=0 qtd_duvidas=0
-    local -A cod=() saiu=() parecer=() evid=() falha=() limpo=()
+    local -A cod=() saiu=()
     for id in "${IDS[@]}"; do [[ "${SITUACAO[$id]}" != pendente ]] || ids+=("$id"); done
-    printf '\n%s\n' "${PT:+Analisando ${#ids[@]} controle(s) pendente(s). Só leitura; logs dos últimos $DIAS dia(s).}${EN:+Analyzing ${#ids[@]} pending control(s). Read-only; logs from the last $DIAS day(s).}"
+    printf '\n%s\n' "${PT:+O que pode quebrar: procurando quem depende dos ${#ids[@]} controle(s) acima. Só leitura; logs dos últimos $DIAS dia(s).}${EN:+What may break: looking for whoever depends on the ${#ids[@]} control(s) above. Read-only; logs from the last $DIAS day(s).}"
     for id in "${ids[@]}"; do
-        evid[$id]=""; falha[$id]=""; limpo[$id]=""
+        EVIDENCIA[$id]=""; SEM_LER[$id]=""; LIMITES[$id]=""
         sinal_de "$id"
         if [[ -z "$SINAL" ]]; then
-            parecer[$id]="Sem verificação automática"; [[ -n "${MOTIVO[$id]}" ]] || parecer[$id]="Sem risco conhecido"
+            PARECER[$id]="Sem verificação automática"; [[ -n "${MOTIVO[$id]}" ]] || PARECER[$id]="Sem risco conhecido"
             continue
         fi
         chave="$SINAL"; case "$SINAL" in servico | modulo | noexec) chave+=" ${ARGS[$id]}" ;; esac
@@ -2012,39 +2391,39 @@ analisa() { # um parecer por controle pendente e as listas para --exclude; quem 
             cod[$chave]="$rc"
         fi
         if [[ "${cod[$chave]}" != 0 ]]; then
-            parecer[$id]="Não verificado"; falha[$id]="${saiu[$chave]:-${PT:+a consulta devolveu erro}${EN:+the query returned an error}}"
-            registro ANALYZE aviso "${PT:+Não consegui verificar $id: ${falha[$id]}}${EN:+Could not check $id: ${falha[$id]}}" control "$id" result unreadable
+            PARECER[$id]="Não verificado"; SEM_LER[$id]="${saiu[$chave]:-${PT:+a consulta devolveu erro}${EN:+the query returned an error}}"
+            registro ANALYZE aviso "${PT:+Não consegui verificar $id: ${SEM_LER[$id]}}${EN:+Could not check $id: ${SEM_LER[$id]}}" control "$id" result unreadable
             continue
         fi
-        evid[$id]="$(sed -nE 's/^(forte|indicio)\|//p' <<<"${saiu[$chave]}" | paste -sd'|' | sed 's/|/ | /g')"
-        limpo[$id]="$(sed -n 's/^nota|//p' <<<"${saiu[$chave]}")"
-        if grep -q '^forte|' <<<"${saiu[$chave]}"; then parecer[$id]="Uso observado"; usados+="${usados:+,}$id"; qtd_usados=$((qtd_usados + 1))
-        elif grep -q '^indicio|' <<<"${saiu[$chave]}"; then parecer[$id]="Confirmar antes"; duvidas+="${duvidas:+,}$id"; qtd_duvidas=$((qtd_duvidas + 1))
-        else parecer[$id]="Nenhum sinal"; fi
+        EVIDENCIA[$id]="$(sed -nE 's/^(forte|indicio)\|//p' <<<"${saiu[$chave]}" | paste -sd'|' | sed 's/|/ | /g')"
+        LIMITES[$id]="$(sed -n 's/^nota|//p' <<<"${saiu[$chave]}")"
+        if grep -q '^forte|' <<<"${saiu[$chave]}"; then PARECER[$id]="Uso observado"; usados+="${usados:+,}$id"; qtd_usados=$((qtd_usados + 1))
+        elif grep -q '^indicio|' <<<"${saiu[$chave]}"; then PARECER[$id]="Confirmar antes"; duvidas+="${duvidas:+,}$id"; qtd_duvidas=$((qtd_duvidas + 1))
+        else PARECER[$id]="Nenhum sinal"; fi
     done
 
     SAIDA[excluir]="$usados"; SAIDA[confirmar]="$duvidas"
     if [[ -n "$APONTADOS" ]]; then # o último texto de cada controle é o que vale
-        for id in "${ids[@]}"; do printf '%s\t%s\n' "$id" "$(case "${parecer[$id]}" in Uso*) echo "deve quebrar" ;; Confirmar*) echo "confirme antes" ;; esac)"; done >>"$APONTADOS"
+        for id in "${ids[@]}"; do printf '%s\t%s\n' "$id" "$(case "${PARECER[$id]}" in Uso*) echo "deve quebrar" ;; Confirmar*) echo "confirme antes" ;; esac)"; done >>"$APONTADOS"
     fi
     registro ANALYZE info "${PT:+${#ids[@]} controle(s) analisado(s): $qtd_usados deve(m) quebrar algo, $qtd_duvidas a confirmar}${EN:+${#ids[@]} control(s) analyzed: $qtd_usados likely to break something, $qtd_duvidas to confirm}" should_break "$usados" confirm "$duvidas"
 
     for n in "Uso observado" "Confirmar antes" "Não verificado"; do
         q=0
         for id in "${ids[@]}"; do
-            [[ "${parecer[$id]}" == "$n" ]] || continue
+            [[ "${PARECER[$id]}" == "$n" ]] || continue
             ((q++)) || case "$n" in
                 Uso*) printf '\n%s%s%s\n' "$C_VERM" "${PT:+Uso observado: estes devem quebrar algo}${EN:+Usage found: these are likely to break something}" "$C_0" ;;
                 Conf*) printf '\n%s%s%s\n' "$C_AMAR" "${PT:+Indício: confirme com quem usa}${EN:+Sign of use: confirm with whoever uses it}" "$C_0" ;;
                 *) printf '\n%s%s%s\n' "$C_AMAR" "${PT:+Não consegui verificar}${EN:+Could not check}" "$C_0" ;;
             esac
-            printf '%s  [%s] %s %s%s\n        %s\n' "$(cor_nivel "${NIVEL[$id]}")" "${NOMES[${NIVEL[$id]}]}" "$id" "${TITULO[$id]}" "$C_0" "${evid[$id]:-${falha[$id]}}"
+            printf '%s  [%s] %s %s%s\n        %s\n' "$(cor_nivel "${NIVEL[$id]}")" "${NOMES[${NIVEL[$id]}]}" "$id" "${TITULO[$id]}" "$C_0" "${EVIDENCIA[$id]:-${SEM_LER[$id]}}"
             [[ -z "${MOTIVO[$id]}" ]] || printf '        %s%s %s%s\n' "$C_FRACO" "${PT:+Risco:}${EN:+Risk:}" "${MOTIVO[$id]}" "$C_0"
         done
     done
     echo
     for n in "Uso observado" "Confirmar antes" "Não verificado" "Nenhum sinal" "Sem verificação automática" "Sem risco conhecido"; do
-        q=0; for id in "${ids[@]}"; do [[ "${parecer[$id]}" != "$n" ]] || q=$((q + 1)); done
+        q=0; for id in "${ids[@]}"; do [[ "${PARECER[$id]}" != "$n" ]] || q=$((q + 1)); done
         printf '  %4d  %s\n' "$q" "${NOMES[$n]}"
     done
     echo
@@ -2056,9 +2435,6 @@ analisa() { # um parecer por controle pendente e as listas para --exclude; quem 
         [[ -z "$usados" ]] || echo "${PT:+Deve quebrar, exclua:   }${EN:+Likely to break, exclude: }--exclude $usados"
         [[ -z "$duvidas" ]] || printf '%s\n' "${PT:+Você decide se exclui:  }${EN:+Your call to exclude:     }$duvidas" "  ${PT:+Veja acima o motivo de cada um. Para não aplicar, inclua o número no --exclude. O que não estiver lá será aplicado.}${EN:+The reason for each one is above. To keep one from being applied, add its number to --exclude. Whatever is not there will be applied.}"
     fi
-    q="${PT:+nenhum}${EN:+none}"
-    salva_relatorio linhas_analise "$(date +%Y%m%d-%H%M%S)-Analyze" "" "" "" "${PT:+Deve quebrar, exclua}${EN:+Likely to break, exclude}|${usados:+--exclude }${usados:-$q}" "${PT:+Você decide se exclui}${EN:+Your call to exclude}|${duvidas:-$q}" \
-        "${PT:+Logs olhados|últimos $DIAS dia(s)}${EN:+Logs checked|last $DIAS day(s)}" "${PT:+Versão|ArmorL $VERSAO, em homologação}${EN:+Version|ArmorL $VERSAO, under testing}"
     echo "${PT:+Nenhum sinal não é garantia: o que só roda no fim do mês pode não aparecer aqui. Faça o piloto antes de expandir.}${EN:+No sign of use is no guarantee: what only runs at month end may not show up here. Run a pilot before rolling out.}"
 }
 
@@ -2112,26 +2488,37 @@ fotografa() { # guarda a situação de agora como o "antes" desta execução
     for id in "${TODOS[@]}"; do ANTES[$id]="${SITUACAO[$id]}"; ACHADO_ANTES[$id]="${ACHADO[$id]}"; done
 }
 
+texto_adesao() { # texto_adesao <conformes> <aplicáveis>: define AD_PCT (null quando não há o que contar), AD_VISTO ("61,0%") e AD_TEXTO
+    local dec
+    AD_OK="$1"; AD_TOT="$2"
+    if (($2 == 0)); then AD_PCT=null; AD_VISTO="-"; AD_TEXTO="${PT:+nenhum controle se aplica}${EN:+no control applies}"; return 0; fi
+    dec=$(((2000 * $1 + $2) / (2 * $2))); AD_PCT="$((dec / 10)).$((dec % 10))"
+    AD_VISTO="${PT:+${AD_PCT/./,}}${EN:+$AD_PCT}%"
+    AD_TEXTO="$AD_VISTO ${PT:+($1 de $2 aplicáveis)}${EN:+($1 of $2 applicable)}"
+}
 # Conta tudo o que se aplica e o script sabe verificar, inclusive o que só se corrige à mão.
-adesao() { # adesao <nível|todos> <ANTES|SITUACAO>: define AD_TEXTO e AD_PCT (null quando não há o que contar)
-    local id ok=0 tot=0 dec
+adesao() { # adesao <nível|todos> <ANTES|SITUACAO>: define AD_* como texto_adesao
+    local id ok=0 tot=0
     local -n mapa="$2"
     for id in "${TODOS[@]}"; do
         [[ "$1" == todos || "${NIVEL[$id]}" == "$1" ]] || continue
         case "${mapa[$id]}" in conforme) ok=$((ok + 1)); tot=$((tot + 1)) ;; pendente | "a mao") tot=$((tot + 1)) ;; esac
     done
-    if ((tot == 0)); then AD_PCT=null; AD_TEXTO="${PT:+nenhum controle se aplica}${EN:+no control applies}"; return 0; fi
-    dec=$(((2000 * ok + tot) / (2 * tot))); AD_PCT="$((dec / 10)).$((dec % 10))"
-    AD_TEXTO="${PT:+${AD_PCT/./,}% ($ok de $tot aplicáveis)}${EN:+$AD_PCT% ($ok of $tot applicable)}"
+    texto_adesao "$ok" "$tot"
 }
-evolucao() { # evolucao <nível|todos>: define EVOLUCAO, como "subiu de 61,0% para 83,5% (200 de 240 aplicáveis)", e AD_ANTES
+texto_evolucao() { # texto_evolucao <conformes e aplicáveis antes> <conformes e aplicáveis agora>: define EVOLUCAO e AD_ANTES
     local de
-    adesao "$1" ANTES; AD_ANTES="$AD_PCT"; de="${PT:+${AD_PCT/./,}}${EN:+$AD_PCT}%"
-    adesao "$1" SITUACAO; EVOLUCAO="$AD_TEXTO"
+    texto_adesao "$1" "$2"; AD_ANTES="$AD_PCT"; de="$AD_VISTO"
+    texto_adesao "$3" "$4"; EVOLUCAO="${PT:+é de $AD_TEXTO}${EN:+is $AD_TEXTO}"
     [[ "$AD_ANTES" != null && "$AD_PCT" != null ]] || return 0
     if ((10#${AD_PCT/./} > 10#${AD_ANTES/./})); then EVOLUCAO="${PT:+subiu de $de para $AD_TEXTO}${EN:+rose from $de to $AD_TEXTO}"
     elif ((10#${AD_PCT/./} < 10#${AD_ANTES/./})); then EVOLUCAO="${PT:+caiu de $de para $AD_TEXTO}${EN:+went down from $de to $AD_TEXTO}"
     else EVOLUCAO="${PT:+ficou igual, em $AD_TEXTO}${EN:+stayed the same, at $AD_TEXTO}"; fi
+}
+evolucao() { # evolucao <nível|todos>: "subiu de 61,0% para 83,5% (200 de 240 aplicáveis)", desta execução
+    local ok tot
+    adesao "$1" ANTES; ok="$AD_OK"; tot="$AD_TOT"
+    adesao "$1" SITUACAO; texto_evolucao "$ok" "$tot" "$AD_OK" "$AD_TOT"
 }
 
 resumo() {
@@ -2190,14 +2577,15 @@ mostra_proximo() {
     [[ -z "$PROXIMO" ]] || printf '\n%s\n' "${PT:+Próximo nível: $PROXIMO, $PROXIMO_N pendente(s). Antes de subir, use a máquina alguns dias sem reclamação e rode o Analyze.}${EN:+Next level: ${NOMES[$PROXIMO]}, $PROXIMO_N pending. Before moving up, use the machine for a few days without complaints and run Analyze.}"
 }
 
-mostra_pendentes() {
-    local n id
+mostra_pendentes() { # o que mudaria: o valor de hoje e o novo
+    local n id ONDE VALOR estava
     for n in "${NIVEIS[@]}"; do
         for id in "${IDS[@]}"; do
             [[ "${NIVEL[$id]}" == "$n" && "${SITUACAO[$id]}" == pendente ]] || continue
             printf '%s  [%s] %s %s%s\n' "$(cor_nivel "$n")" "${NOMES[$n]}" "$id" "${TITULO[$id]}" "$C_0"
             [[ -z "${MOTIVO[$id]}" ]] || printf '        %s %s\n' "${PT:+Atenção:}${EN:+Caution:}" "${MOTIVO[$id]}"
-            printf '        %s%s%s\n' "$C_FRACO" "${ACHADO[$id]:0:300}" "$C_0"
+            descreve "${TIPO[$id]}" "${ARGS[$id]}"; estava="${ACHADO[$id]%; }"; estava="${estava:0:300}"
+            printf '        %s%s -> %s%s\n' "$C_FRACO" "${estava:-$ONDE}" "$VALOR" "$C_0"
         done
     done
 }
@@ -2291,64 +2679,6 @@ descreve() { # define ONDE e VALOR a partir do tipo e dos argumentos do catálog
     esac
 }
 
-# Uma linha por controle, precedida das linhas de resumo com a adesão. FEITO diz, por número do controle, o que
-# esta execução fez; o que não está lá só foi verificado. EVOLUIU diz se há um antes e um depois.
-linhas_adesao() { # linhas_adesao <interno|exibido>
-    local id n res porque antes atual texto risco quando ONDE VALOR certo="${PT:+conforme o recomendado}${EN:+as recommended}"
-    quando="$(date +%FT%T)"
-    if [[ "$1" == interno || -n "$PT" ]]; then echo 'Data;Maquina;Baseline;Numero;Secao;Controle;Impacto;Resultado;Onde;ValorAnterior;ValorAtual;ValorRecomendado;PorQue;Justificativa;RiscoConhecido;Backup'
-    else echo 'Date;Machine;Baseline;Number;Section;Control;Impact;Result;Where;ValueBefore;ValueNow;RecommendedValue;Reason;Rationale;KnownRisk;Backup'; fi
-    for n in todos "${NIVEIS[@]}"; do
-        if [[ -n "$EVOLUIU" ]]; then evolucao "$n"; texto="$EVOLUCAO"; else adesao "$n" SITUACAO; texto="$AD_TEXTO"; fi
-        res=RESUMO; [[ "$1" == interno ]] || { res="${NOMES[RESUMO]}"; n="${NOMES[$n]}"; }
-        linha_csv "$quando" "$HOSTNAME" "$BASELINE" "$res" "" "${PT:+Adesão à baseline}${EN:+Baseline compliance}" "$n" "$texto" "" "" "" "" "" "" "" "${SAIDA[backup]}"
-    done
-    for id in "${TODOS[@]}"; do
-        n="${NIVEL[$id]}"
-        risco="${MOTIVO[$id]}"; declare -F "a_${TIPO[$id]}" >/dev/null || risco="" # ali o motivo é como resolver
-        descreve "${TIPO[$id]}" "${ARGS[$id]}"
-        antes="${ACHADO_ANTES[$id]%; }"; [[ -n "$antes" || "${ANTES[$id]}" != conforme ]] || antes="$certo"
-        atual="${ACHADO[$id]%; }"; [[ -n "$atual" || "${SITUACAO[$id]}" != conforme ]] || atual="$certo"
-        if [[ -n "${FEITO[$id]:-}" ]]; then
-            res="${FEITO[$id]%%|*}"; porque="${FEITO[$id]#*|}"; [[ "$res" != Aplicado ]] || atual="$VALOR"
-        else
-            case "${SITUACAO[$id]}" in
-                conforme) res="Já conforme"; porque="${PT:+O controle $id já era atendido.}${EN:+The control $id was already met.}" ;;
-                manual) res="Conferir à mão"; porque="${PT:+O ArmorL não sabe conferir este.}${EN:+ArmorL cannot check this one.} ${MOTIVO[$id]}" ;;
-                "a mao") res="Corrigir à mão"; porque="${PT:+O ArmorL confere, mas não corrige sozinho. Como resolver:}${EN:+ArmorL checks it but does not fix it by itself. How to fix:} ${MOTIVO[$id]}" ;;
-                "nao se aplica") res="Não se aplica"; porque="${PT:+O recurso não existe nesta máquina.}${EN:+The feature does not exist on this machine.}" ;;
-                *) res="Não aplicado"
-                    if [[ ",$FORA," == *",$id,"* ]]; then porque="${PT:+Excluído por quem executou, com --exclude ou sem marcar no modo interativo.}${EN:+Excluded by whoever ran it, with --exclude or by not selecting it in interactive mode.}"
-                    else porque="${PT:+Pendente: fora do que foi pedido nesta execução (nível $n).}${EN:+Pending: outside what was requested in this run (${NOMES[$n]} level).}"; fi ;;
-            esac
-        fi
-        [[ "$1" == interno ]] || { res="${NOMES[$res]}"; n="${NOMES[$n]}"; }
-        linha_csv "$quando" "$HOSTNAME" "$BASELINE" "$id" "${SECAO[$id]}" "${TITULO[$id]}" "$n" "$res" "$ONDE" "$antes" "$atual" "$VALOR" "$porque" "${JUSTIFICATIVA[$id]}" "$risco" "${SAIDA[backup]}"
-    done
-}
-
-# O relatório da execução: a foto de agora ou, quando algo mudou, como estava e como ficou.
-grava_relatorio() { # grava_relatorio <data-hora>
-    local id n q restam="" feitos=0 falhas=0 dia frase acao com_falha=""
-    for id in "${!FEITO[@]}"; do if [[ "${FEITO[$id]}" == Falhou* ]]; then falhas=$((falhas + 1)); else feitos=$((feitos + 1)); fi; done
-    for n in "${NIVEIS[@]}"; do
-        q=0; for id in "${TODOS[@]}"; do [[ "${NIVEL[$id]}" != "$n" || "${SITUACAO[$id]}" != pendente ]] || q=$((q + 1)); done
-        ((q == 0)) || restam+="${restam:+$'\n'}$n|$q|$(comando) --action apply --level ${NIVEL_INGLES[$n]}"
-    done
-    ((falhas == 0)) || com_falha="${PT:+ e $falhas com falha}${EN:+ and $falhas failed}"
-    dia="$(date "${PT:++%d/%m/%Y}${EN:++%F}")"; evolucao todos
-    case "$ACAO" in
-        apply) acao="${PT:+Apply (aplicar)}${EN:+Apply}"
-            if [[ -n "$EVOLUIU" ]]; then frase="${PT:+Em $dia, $feitos controle(s) aplicado(s)$com_falha. A adesão à baseline $EVOLUCAO.}${EN:+On $dia, $feitos control(s) were applied$com_falha. Baseline compliance $EVOLUCAO.}"
-            else frase="${PT:+Em $dia, nada a aplicar na seleção. A adesão à baseline é de $AD_TEXTO.}${EN:+On $dia, there was nothing to apply in the selection. Baseline compliance is $AD_TEXTO.}"; fi ;;
-        restore) acao="${PT:+Restore (restaurar)}${EN:+Restore}"; frase="${PT:+Em $dia, $feitos controle(s) voltaram ao backup. A adesão à baseline $EVOLUCAO.}${EN:+On $dia, $feitos control(s) went back to the backup. Baseline compliance $EVOLUCAO.}" ;;
-        simulate) acao="${PT:+Simulate (simular): nada foi alterado}${EN:+Simulate: nothing was changed}"; frase="${PT:+Simulação de $dia: $feitos controle(s) mudariam. A adesão à baseline hoje é de $AD_TEXTO.}${EN:+Simulation of $dia: $feitos control(s) would change. Baseline compliance today is $AD_TEXTO.}" ;;
-        *) acao="${PT:+Check (verificar): só leitura}${EN:+Check: read-only}"; frase="${PT:+Foto do ambiente em $dia: a adesão à baseline é de $AD_TEXTO.}${EN:+Snapshot of the environment on $dia: baseline compliance is $AD_TEXTO.}" ;;
-    esac
-    salva_relatorio linhas_adesao "$1-${ACAO^}" "$EVOLUIU" "$frase" "$restam" "${PT:+Máquina}${EN:+Machine}|$HOSTNAME, $SISTEMA" "${PT:+Ação}${EN:+Action}|$acao" "Backup|${SAIDA[backup]:-${PT:+nenhum: nada foi alterado}${EN:+none: nothing was changed}}" \
-        "Baseline|${PT:+Hardening customizado, com base no CIS}${EN:+Customized hardening, based on CIS}" "${PT:+Versão|ArmorL $VERSAO, em homologação: uso em produção ainda não validado}${EN:+Version|ArmorL $VERSAO, under testing: not validated for production use yet}"
-}
-
 pergunta() { # pergunta <texto> <resposta exata que confirma>
     local r=""
     ((ASSUME_SIM)) && return 0
@@ -2414,6 +2744,7 @@ aplica() {
     if ((${#pend[@]} == 0)); then
         for id in "${IDS[@]}"; do [[ "${SITUACAO[$id]}" != "a mao" ]] || falhas=$((falhas + 1)); done
         if ((falhas)); then log_warn "${PT:+Nada a mudar: do que você pediu, $falhas só se corrige à mão. A lista está acima.}${EN:+Nothing to change: of what you asked for, $falhas can only be fixed manually. The list is above.}"; else log_ok "${PT:+Nada a mudar.}${EN:+Nothing to change.}"; fi
+        fecha_relatorio
         return 0
     fi
     if ((FULL)); then
@@ -2425,11 +2756,12 @@ aplica() {
         [[ "${NIVEIS[*]}" != *"$PROXIMO"*" $menor"* || -z "$PROXIMO" ]] || log_warn "${PT:+O nível $PROXIMO ainda tem $PROXIMO_N pendente(s). O caminho gradual é terminar um nível, observar e só então subir.}${EN:+The ${NOMES[$PROXIMO]} level still has $PROXIMO_N pending. The gradual path is to finish one level, watch it, and only then move up.}"
     fi
     if ((ASSUME_SIM && !ACEITO_RISCO && (FULL || criticos))); then
-        recusa RISK_NOT_ACCEPTED "${PT:+Há controle crítico na seleção, e sem perguntas ele exige o aceite do risco. Nada foi alterado.}${EN:+There is a critical control in the selection, and without questions it requires accepting the risk. Nothing was changed.}" "${PT:+Leia o risco de cada um no Simulate e, se concordar, acrescente --accept-risk.}${EN:+Read the risk of each one in Simulate and, if you agree, add --accept-risk.}"
+        recusa RISK_NOT_ACCEPTED "${PT:+Há controle crítico na seleção, e sem perguntas ele exige o aceite do risco. Nada foi alterado.}${EN:+There is a critical control in the selection, and without questions it requires accepting the risk. Nothing was changed.}" "${PT:+Leia o risco de cada um no Analyze e, se concordar, acrescente --accept-risk.}${EN:+Read the risk of each one in Analyze and, if you agree, add --accept-risk.}"
         return 2
     fi
     if ((criticos && !FULL)); then palavra=CRITICAL; log_warn "${PT:+$criticos controle(s) crítico(s): podem cortar a rede ou trancar o acesso. Mantenha uma sessão root aberta.}${EN:+$criticos critical control(s): they may cut off the network or lock you out. Keep a root session open.}"; fi
     for id in "${pend[@]}"; do [[ "${NIVEL[$id]}" == baixo ]] || { log_info "${PT:+Para saber o que pode quebrar nesta máquina, rode antes o Analyze.}${EN:+To know what may break on this machine, run Analyze first.}"; break; }; done
+    mostra_volta
     mostra_ponto
     ((!INTERATIVO)) || mostra_comando
     mostra_aviso
@@ -2447,10 +2779,10 @@ aplica() {
     registro DISCLAIMER marco "${PT:+Aviso de responsabilidade aceito por quem executou.}${EN:+Disclaimer accepted by whoever ran it.} ${RESPONSABILIDADE[*]}" result accepted by "$n" accept_risk "$( ((ACEITO_RISCO)) && echo true || echo false)"
 
     niveis="$(for id in "${pend[@]}"; do echo "${NIVEL[$id]}"; done | sort -u | paste -sd,)"
-    abre_backup "$niveis" || { falha ERROR "" BACKUP_FAILED "${PT:+Não consegui gravar o backup. Nada foi alterado.}${EN:+Could not write the backup. Nothing was changed.}" "${PT:+Veja se $RAIZ_FIXA e $RAIZ_TMP têm espaço e aceitam gravação.}${EN:+Check whether $RAIZ_FIXA and $RAIZ_TMP have space and accept writes.}" "$BK_FIXO"; return 1; }
-    log_info "${PT:+Backup em $BK_TMP e $BK_FIXO}${EN:+Backup in $BK_TMP and $BK_FIXO}"
-    SAIDA[backup]="${BK_FIXO##*/}"; SAIDA[mudou]=true; SAIDA[reiniciar]=true
-    registro BACKUP info "${PT:+Backup salvo em $BK_FIXO e $BK_TMP}${EN:+Backup saved to $BK_FIXO and $BK_TMP}" result success backup "${SAIDA[backup]}"
+    abre_aplicacao "$niveis" "${#pend[@]}" || { falha ERROR "" BACKUP_FAILED "${PT:+Não consegui gravar o backup. Nada foi alterado.}${EN:+Could not write the backup. Nothing was changed.}" "${PT:+Veja se $RAIZ_FIXA e $RAIZ_TMP têm espaço e aceitam gravação.}${EN:+Check whether $RAIZ_FIXA and $RAIZ_TMP have space and accept writes.}" "$RAIZ_FIXA/$FOTO"; return 1; }
+    ((!FOTO_NOVA)) || log_warn "${PT:+Não havia um Check antes: tirei a foto da máquina e salvei o backup em $RAIZ_FIXA/$FOTO}${EN:+There was no Check before: the snapshot was taken and the backup was saved to $RAIZ_FIXA/$FOTO}"
+    SAIDA[backup]="$FOTO"; SAIDA[mudou]=true; SAIDA[reiniciar]=true
+    registro BACKUP info "${PT:+O que cada controle muda será anotado antes em $BK_FIXO e $BK_TMP}${EN:+What each control changes will be written first to $BK_FIXO and $BK_TMP}" result success backup "$FOTO"
     log_info "${PT:+Aplicando ${#pend[@]} controle(s). Pode levar alguns minutos.}${EN:+Applying ${#pend[@]} control(s). It may take a few minutes.}"
     for id in "${pend[@]}"; do
         nivel="${NIVEL_INGLES[${NIVEL[$id]}]^}"; texto="${ACHADO[$id]:-${PT:+sem detalhe}${EN:+no detail}}"
@@ -2483,25 +2815,13 @@ aplica() {
     printf '\n%s\n' "${PT:+${SAIDA[aplicados]} controle(s) aplicado(s), $falhas com falha.}${EN:+${SAIDA[aplicados]} control(s) applied, $falhas failed.}"
     EVOLUIU=1; evolucao todos; SAIDA[adesao_antes]="$AD_ANTES"; SAIDA[adesao]="$AD_PCT"
     echo "${PT:+Adesão à baseline:}${EN:+Baseline compliance:} $EVOLUCAO."
-    grava_relatorio "${BK_FIXO##*/}"
-    echo "${PT:+Reinicie quando puder e confira se tudo sobe.}${EN:+Restart when you can and check that everything comes up.}"
+    fecha_relatorio
+    echo; echo "${PT:+Reinicie quando puder e confira se tudo sobe.}${EN:+Restart when you can and check that everything comes up.}"
+    log_warn "${PT:+Depois de reiniciar, rode o Check: ele confere o que ficou e salva o backup deste ponto. Sem ele, o Restore desfaz o próximo nível junto com este.}${EN:+After restarting, run Check: it verifies what stayed and saves the backup of this point. Without it, Restore undoes the next level together with this one.}"
     mostra_proximo
-    echo "${PT:+Para desfazer:}${EN:+To undo:} $(comando) --action restore --backup ${BK_FIXO##*/}"
+    echo "${PT:+Para desfazer:}${EN:+To undo:} $(comando) --action restore --backup $FOTO"
     ((falhas == 0))
 }
-
-lista_backups() { # do mais novo para o mais antigo; vale a cópia fixa e, na falta dela, a do /tmp
-    local r d
-    for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do
-        for d in "$r"/*/; do
-            d="${d%/}"
-            if [[ "${d##*/}" =~ ^[0-9]{8}-[0-9]{6}$ && -f "$d/manifesto.tsv" && ! -L "$d" && "$(stat -c '%u' "$d")" == 0 ]]; then printf '%s\n' "${d##*/}"; fi
-        done
-    done | sort -ru
-    return 0
-}
-pasta_backup() { local r; for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do [[ -f "$r/$1/manifesto.tsv" ]] && { printf '%s' "$r/$1"; return 0; }; done; return 1; }
-backups_abertos() { local b; while IFS= read -r b; do [[ -f "$(pasta_backup "$b")/restaurado" ]] || printf '%s\n' "$b"; done < <(lista_backups); }
 
 nome_item() { # nome_item <campos do manifesto...>: o item em palavras, para a tela e o registro
     local tipo="$1"; shift
@@ -2555,15 +2875,22 @@ volta_item() { # <pasta do backup> <campos do manifesto...>
     esac
 }
 
-restaura_um() { # restaura_um <id>
-    local id="$1" bk linha maquina falhas=0 A_REMOVER=() campos k v r CODIGO PORQUE SOLUCAO DETALHE_ERRO ONDE_ERRO=volta_item
-    bk="$(pasta_backup "$id")"
-    IFS=$'\t' read -r _ maquina _ <"$bk/manifesto.tsv"
-    [[ "$maquina" == "$HOSTNAME" ]] || { falha RESTORE "" BACKUP_OTHER_MACHINE "${PT:+O backup $id é de outra máquina ($maquina).}${EN:+Backup $id belongs to another machine ($maquina).}" "${PT:+Restaure na máquina de origem. Os valores de uma não servem para a outra.}${EN:+Restore it on the machine it came from. The values of one do not fit the other.}" "" backup "$id"; return 1; }
-    registro RESTORE marco "${PT:+Restaurando o backup $id}${EN:+Restoring backup $id}" backup "$id" result started
+itens_do_manifesto() { # do último para o primeiro. Linha sem o fim foi cortada: a mudança dela não chegou a ser feita
+    if [[ -n "$(tail -c1 -- "$1")" ]]; then sed '$d' -- "$1"; else cat -- "$1"; fi | sed '/^#/d' | tac
+}
+confere_aplicacao() { # roda para todas antes da primeira volta: um problema na segunda deixaria a máquina no meio do caminho
+    local p maquina
+    p="$(pasta_aplicacao "$1")"
+    [[ -n "$p" ]] || { falha RESTORE "" BACKUP_UNREADABLE "${PT:+Não consegui ler o manifesto de $1. Nada foi restaurado.}${EN:+Could not read the manifest of $1. Nothing was restored.}" "${PT:+O arquivo foi cortado, por disco cheio ou queda de energia. A configuração de antes está em etc.tar.gz, na pasta do Check.}${EN:+The file was cut short, by a full disk or a power loss. The previous configuration is in etc.tar.gz, in the Check folder.}" "$RAIZ_FIXA/$1/manifesto.tsv" backup "${1%%/*}"; return 1; }
+    IFS=$'\t' read -r _ maquina _ <"$p/manifesto.tsv"
+    [[ "$maquina" == "$HOSTNAME" ]] || { falha RESTORE "" BACKUP_OTHER_MACHINE "${PT:+O backup ${1%%/*} é de outra máquina ($maquina).}${EN:+Backup ${1%%/*} belongs to another machine ($maquina).}" "${PT:+Restaure na máquina de origem. Os valores de uma não servem para a outra.}${EN:+Restore it on the machine it came from. The values of one do not fit the other.}" "" backup "${1%%/*}"; return 1; }
+}
+restaura_um() { # restaura_um <aplicação>
+    local bk linha falhas=0 A_REMOVER=() campos k v r nome CODIGO PORQUE SOLUCAO DETALHE_ERRO ONDE_ERRO=volta_item id="${1%%/*}"
+    bk="$(pasta_aplicacao "$1")"; nome="$(nome_aplicacao "$1")"
+    registro RESTORE marco "${PT:+Desfazendo $nome}${EN:+Undoing $nome}" backup "$id" result started
     SAIDA[mudou]=true; SAIDA[reiniciar]=true
     while IFS= read -r linha; do
-        [[ "$linha" != '#'* ]] || continue
         IFS=$'\t' read -r -a campos <<<"$linha"
         # Pacotes instalados pelo ArmorL saem juntos, antes de voltar os arquivos que eles mexeram
         if ((${#A_REMOVER[@]})) && [[ "${campos[0]}" != pacote ]]; then
@@ -2572,54 +2899,60 @@ restaura_um() { # restaura_um <id>
         fi
         if volta_item "$bk" "${campos[@]}" 2>"$TRABALHO/erro"; then registro ITEM info "${PT:+Voltou ao que era:}${EN:+Back to what it was:} $(nome_item "${campos[@]}")" backup "$id" result success
         else falhas=$((falhas + 1)); explica "$(<"$TRABALHO/erro")"; falha ITEM "$(nome_item "${campos[@]}")" "$CODIGO" "$PORQUE" "$SOLUCAO" "$DETALHE_ERRO" backup "$id"; fi
-    done < <(tac "$bk/manifesto.tsv")
+    done < <(itens_do_manifesto "$bk/manifesto.tsv")
     # Segunda passada: repor ip_forward muda outros parâmetros de rede
     while IFS=$'\t' read -r _ k v; do sysctl -qw "$k=$v" 2>/dev/null || true; done < <(grep -P '^sysctl\t' "$bk/manifesto.tsv" || true)
     systemctl daemon-reload 2>/dev/null || true
     systemctl try-reload-or-restart systemd-journald ssh.service 2>/dev/null || true
     if ((falhas)); then
         SAIDA[falhas]=$falhas
-        log_warn "${PT:+Backup $id: $falhas item(ns) não voltaram. Parei aqui.}${EN:+Backup $id: $falhas item(s) not restored. Stopped here.}"
-        registro RESTORE erro "${PT:+Backup $id: $falhas item(ns) não voltaram}${EN:+Backup $id: $falhas item(s) not restored}" backup "$id" result failure
+        log_warn "${PT:+$nome: $falhas item(ns) não voltaram. Parei aqui.}${EN:+$nome: $falhas item(s) not restored. Stopped here.}"
+        registro RESTORE erro "${PT:+$nome: $falhas item(ns) não voltaram}${EN:+$nome: $falhas item(s) not restored}" backup "$id" result failure
         return 1
     fi
-    registro RESTORE marco "${PT:+Backup $id restaurado}${EN:+Backup $id restored}" backup "$id" result success
-    for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do [[ ! -d "$r/$id" ]] || date -u +%FT%TZ >"$r/$id/restaurado"; done
-    log_ok "${PT:+Backup $id restaurado.}${EN:+Backup $id restored.}"
+    registro RESTORE marco "${PT:+Desfeito: $nome}${EN:+Undone: $nome}" backup "$id" result success
+    for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do [[ ! -d "$r/$1" ]] || date -u +%FT%TZ >"$r/$1/restaurado"; done
+    echo "${PT:+Desfeito: $nome.}${EN:+Undone: $nome.}"
 }
 
 restaura() {
-    local lista fila=() feitos="" b r="" i id rc=0 quais
-    mapfile -t lista < <(backups_abertos)
-    ((${#lista[@]})) || { echo "${PT:+Nenhum backup para restaurar.}${EN:+No backup to restore.}"; return 0; }
-    printf -v quais '%s, ' "${lista[@]}"; quais="${quais%, }"
+    local todas lista=() fila=() a f r="" i id rc=0 quais="" desfaz
+    mapfile -t todas < <(lista_fotos)
+    for f in "${todas[@]}"; do [[ -z "$(aplicacoes_de "$f")" ]] || { lista+=("$f"); quais+="${quais:+, }$f"; }; done
+    ((${#lista[@]})) || { echo "${PT:+Nenhuma aplicação do ArmorL está valendo nesta máquina: não há o que desfazer.}${EN:+No ArmorL change is in effect on this machine: there is nothing to undo.}"; return 0; }
+    # O Check feito depois do último Apply guarda a máquina já alterada: voltar para ele não desfaria nada
     [[ "$BACKUP" != latest ]] || BACKUP="${lista[0]}"
-    if [[ -z "$BACKUP" ]] && ((ASSUME_SIM)); then falha ERROR "" BACKUP_NOT_CHOSEN "${PT:+Falta dizer qual backup restaurar.}${EN:+The backup to restore was not given.}" "${PT:+Acrescente --backup latest, para o último, ou --backup com o nome da pasta.}${EN:+Add --backup latest, for the last one, or --backup with the folder name.}" ""; return 1; fi
+    if [[ -z "$BACKUP" ]] && ((ASSUME_SIM)); then falha ERROR "" BACKUP_NOT_CHOSEN "${PT:+Falta dizer para qual Check voltar.}${EN:+The Check to go back to was not given.}" "${PT:+Acrescente --backup latest, para o Check anterior ao último Apply, ou --backup com o nome da pasta.}${EN:+Add --backup latest, for the Check before the last Apply, or --backup with the folder name.}" ""; return 1; fi
     if [[ -z "$BACKUP" ]]; then
+        echo
         for i in "${!lista[@]}"; do
-            b="$(pasta_backup "${lista[$i]}")"
-            r=""; for id in $(head -n1 "$b/manifesto.tsv" | cut -f3 | tr ',' ' '); do r+="${r:+, }${NOMES[$id]:-$id}"; done
-            printf '  [%d] %s  %s %s  %s %d\n' $((i + 1)) "${lista[$i]}" "${PT:+níveis:}${EN:+levels:}" "$r" "${PT:+itens:}${EN:+items:}" "$(($(wc -l <"$b/manifesto.tsv") - 1))"
+            desfaz=""; while IFS= read -r a; do desfaz+="${desfaz:+; }$(nome_aplicacao "$a")"; done < <(aplicacoes_de "${lista[$i]}")
+            echo "  [$((i + 1))] $(nome_foto "${lista[$i]}"). ${PT:+Desfaz:}${EN:+Undoes:} $desfaz"
         done
-        r=""; read -r -p "${PT:+Qual backup restaurar? (número, Enter cancela)}${EN:+Which backup to restore? (number, Enter cancels)} " r || true
-        [[ "$r" =~ ^[0-9]+$ ]] && ((r >= 1 && r <= ${#lista[@]})) || { echo "${PT:+Cancelado.}${EN:+Cancelled.}"; CANCELADO=1; return 0; }
-        BACKUP="${lista[$((r - 1))]}"
+        ((${#lista[@]} == 1)) || echo "  ${PT:+Voltar para um mais antigo desfaz também o que está acima dele.}${EN:+Going back to an older one also undoes what is listed above it.}"
+        read -r -p "${PT:+Voltar para qual? (número, Enter cancela)}${EN:+Go back to which one? (number, Enter cancels)} " r || true
+        [[ "$r" =~ ^[0-9]{1,4}$ ]] && ((10#$r >= 1 && 10#$r <= ${#lista[@]})) || { echo "${PT:+Cancelado.}${EN:+Cancelled.}"; CANCELADO=1; return 0; }
+        BACKUP="${lista[$((10#$r - 1))]}"
     fi
-    [[ " ${lista[*]} " == *" $BACKUP "* ]] || { falha ERROR "" BACKUP_NOT_FOUND "${PT:+O backup $BACKUP não existe ou já foi restaurado.}${EN:+Backup $BACKUP does not exist or was already restored.}" "${PT:+Disponíveis:}${EN:+Available:} $quais." ""; return 1; }
-    # Cada backup guarda só o que aquela execução mudou: os mais novos saem antes
-    for b in "${lista[@]}"; do [[ "$b" < "$BACKUP" ]] || fila+=("$b"); done
-    ((${#fila[@]} == 1)) || log_info "${PT:+Vou desfazer também $((${#fila[@]} - 1)) aplicação(ões) mais recente(s), da mais nova para a mais antiga.}${EN:+$((${#fila[@]} - 1)) more recent run(s) will be undone too, from the newest to the oldest.}"
-    pergunta "${PT:+Restaurar ${fila[*]}? Digite}${EN:+Restore ${fila[*]}? Type}" RESTORE || { echo "${PT:+Cancelado.}${EN:+Cancelled.}"; CANCELADO=1; return 0; }
+    if [[ " ${todas[*]} " != *" $BACKUP "* || -e "$(pasta_foto "$BACKUP")/superada" ]]; then falha ERROR "" BACKUP_NOT_FOUND "${PT:+O backup $BACKUP não existe ou já foi restaurado.}${EN:+Backup $BACKUP does not exist or was already restored.}" "${PT:+Disponíveis:}${EN:+Available:} $quais." ""; return 1; fi
+    # Para voltar a uma foto, tudo o que veio depois dela sai antes, da mudança mais nova para a mais antiga
+    for f in "${lista[@]}"; do [[ "$f" < "$BACKUP" ]] || while IFS= read -r a; do fila+=("$a"); done < <(aplicacoes_de "$f"); done
+    if ((${#fila[@]} == 0)); then echo "$(nome_foto "$BACKUP"): ${PT:+nada foi aplicado depois dele, então não há o que desfazer.}${EN:+nothing was applied after it, so there is nothing to undo.}"; return 0; fi
+    echo "${PT:+Volto para:}${EN:+Going back to:} $(nome_foto "$BACKUP")."
+    desfaz=""; for a in "${fila[@]}"; do desfaz+="${desfaz:+; }$(nome_aplicacao "$a")"; done
+    echo "${PT:+O que será desfeito:}${EN:+What will be undone:} $desfaz."
+    for a in "${fila[@]}"; do confere_aplicacao "$a" || return 1; done
+    pergunta "${PT:+Para restaurar, digite}${EN:+To restore, type}" RESTORE || { echo "${PT:+Cancelado.}${EN:+Cancelled.}"; CANCELADO=1; return 0; }
     fotografa
-    for b in "${fila[@]}"; do
-        feitos+="${feitos:+, }$b"; SAIDA[backup]="$feitos"
-        restaura_um "$b" || { rc=1; break; }
-    done
+    SAIDA[backup]="$BACKUP"
+    for a in "${fila[@]}"; do restaura_um "$a" || { rc=1; break; }; done
+    # As fotos mais novas mostram uma máquina que não existe mais: o próximo Apply não pode anotar nelas
+    ((rc)) || for f in "${todas[@]}"; do for r in "$RAIZ_FIXA" "$RAIZ_TMP"; do [[ ! "$f" > "$BACKUP" || ! -f "$r/$f/foto.tsv" ]] || date -u +%FT%TZ >"$r/$f/superada"; done; done
     avalia "${TODOS[@]}"
-    for id in "${TODOS[@]}"; do [[ "${SITUACAO[$id]}" != pendente || "${ANTES[$id]}" == pendente ]] || FEITO[$id]="Restaurado|${PT:+Voltou ao que era antes do backup $feitos.}${EN:+Back to what it was before backup $feitos.}"; done
+    for id in "${TODOS[@]}"; do [[ "${SITUACAO[$id]}" != pendente || "${ANTES[$id]}" == pendente ]] || FEITO[$id]="Restaurado|${PT:+Voltou ao que era antes do Apply.}${EN:+Back to what it was before Apply.}"; done
     EVOLUIU=1; evolucao todos; SAIDA[adesao_antes]="$AD_ANTES"; SAIDA[adesao]="$AD_PCT"
     echo "${PT:+Adesão à baseline:}${EN:+Baseline compliance:} $EVOLUCAO."
-    grava_relatorio "$(date +%Y%m%d-%H%M%S)"
+    fecha_relatorio
     ((rc)) || echo "${PT:+Reinicie para tudo valer.}${EN:+Restart for everything to take effect.}"
     return "$rc"
 }
@@ -2638,17 +2971,19 @@ le_opcao() { # le_opcao <texto> <expressão que aceita>: define R; na terceira r
 }
 
 escolhe_acao() { # define ESCOLHA; vazia para sair
-    local abertos
-    mapfile -t abertos < <(backups_abertos)
+    local f a volta="${PT:+nada para desfazer por enquanto}${EN:+nothing to undo yet}"
+    while IFS= read -r f; do
+        a="$(aplicacoes_de "$f")"; [[ -n "$a" ]] || continue
+        a="$(nome_aplicacao "${a%%$'\n'*}")"; volta="${PT:+desfazer o que foi aplicado. O último foi $a}${EN:+undo what was applied. The last one was $a}"; break
+    done < <(lista_fotos)
     printf '\n%s%s%s\n' "$C_AZUL" "${PT:+O que você quer fazer?}${EN:+What do you want to do?}" "$C_0"
-    echo "  [1] Analyze    ${PT:+analisar: o que pode quebrar nesta máquina}${EN:+what may break on this machine}"
-    echo "  [2] Simulate   ${PT:+simular: o que mudaria, sem mudar nada}${EN:+what would change, without changing anything}"
-    echo "  [3] Check      ${PT:+verificar: a adesão à baseline e o que falta}${EN:+baseline compliance and what is missing}"
-    echo "  [4] Apply      ${PT:+aplicar: todos os controles de um nível ou só os que você marcar}${EN:+every control of a level or only the ones you select}"
-    if ((${#abertos[@]})); then echo "  [5] Restore    ${PT:+restaurar: ${#abertos[@]} backup(s), o último é ${abertos[0]}}${EN:+${#abertos[@]} backup(s), the last one is ${abertos[0]}}"; else echo "  [5] Restore    ${PT:+restaurar: nenhum backup por enquanto}${EN:+no backup yet}"; fi
+    echo "  [1] Check      ${PT:+verificar: mede a adesão e salva o backup. Comece por aqui}${EN:+measure compliance and save the backup. Start here}"
+    echo "  [2] Analyze    ${PT:+analisar: o que mudaria e o que pode quebrar, sem mudar nada}${EN:+what would change and what may break, without changing anything}"
+    echo "  [3] Apply      ${PT:+aplicar: todos os controles de um nível ou só os que você marcar}${EN:+every control of a level or only the ones you select}"
+    echo "  [4] Restore    ${PT:+restaurar: }$volta"
     echo "  [0] ${PT:+Sair}${EN:+Exit}"
-    le_opcao "${PT:+Opção}${EN:+Option}" '^[0-5]$'
-    case "$R" in 1) ESCOLHA=analyze ;; 2) ESCOLHA=simulate ;; 3) ESCOLHA=check ;; 4) ESCOLHA=apply ;; 5) ESCOLHA=restore ;; *) ESCOLHA="" ;; esac
+    le_opcao "${PT:+Opção}${EN:+Option}" '^[0-4]$'
+    case "$R" in 1) ESCOLHA=check ;; 2) ESCOLHA=analyze ;; 3) ESCOLHA=apply ;; 4) ESCOLHA=restore ;; *) ESCOLHA="" ;; esac
 }
 
 escolhe_nivel() { # deixa em IDS só os níveis escolhidos; vazio quando a pessoa volta ao início
@@ -2850,8 +3185,8 @@ readonly VOLTAR=9 # código do processo filho quando a pessoa volta ou cancela n
 termina() { ((!INTERATIVO || !CANCELADO)) || exit "$VOLTAR"; exit "$1"; }
 
 executa() { # a ação que está em ACAO, do começo ao fim; termina com exit
-    local a rc=0 agora niveis="" pend=()
-    INICIO=$SECONDS; ULTIMO_ERRO=""
+    local a rc=0 niveis="" pend=()
+    INICIO=$SECONDS; ULTIMO_ERRO=""; HORA="$(date +%H:%M)"; DIA="$(date +%F)"
     registro START marco "${PT:+Início: $ACAO, $( ((INTERATIVO)) && echo "pelo modo interativo" || echo "por parâmetros")}${EN:+Start: $ACAO, $( ((INTERATIVO)) && echo "from interactive mode" || echo "from parameters")}" version "$VERSAO" \
         source "$( ((INTERATIVO)) && echo menu || echo parameters)" user "${SUDO_USER:-root}" profile ubuntu language "$IDIOMA"
     TRABALHO="$(mktemp -d)"
@@ -2863,8 +3198,10 @@ executa() { # a ação que está em ACAO, do começo ao fim; termina com exit
     log_info "${PT:+Verificando ${#TODOS[@]} controles}${EN:+Checking ${#TODOS[@]} controls}"
     fotografa
     resumo
-    if ((INTERATIVO)); then escolhe_nivel; ((${#IDS[@]})) || { CANCELADO=1; termina 0; }; fi
-    if [[ "$ACAO" == simulate || "$ACAO" == apply ]] || ((INTERATIVO)) && [[ "$ACAO" != analyze ]]; then echo; mostra_pendentes; fi
+    if [[ "$ACAO" != check ]]; then
+        if ((INTERATIVO)); then escolhe_nivel; ((${#IDS[@]})) || { CANCELADO=1; termina 0; }; fi
+        echo; mostra_pendentes
+    fi
     for a in "${IDS[@]}"; do [[ "${SITUACAO[$a]}" != pendente ]] || pend+=("$a"); done
     if ((INTERATIVO && ${#pend[@]})) && [[ "$ACAO" == apply ]]; then
         escolhe_controles; ((${#IDS[@]})) || { CANCELADO=1; termina 0; }
@@ -2875,17 +3212,30 @@ executa() { # a ação que está em ACAO, do começo ao fim; termina com exit
     [[ -n "$niveis$SO_IDS" ]] || niveis=all
     registro SELECTION info "${PT:+${#pend[@]} controle(s) pendente(s) na seleção}${EN:+${#pend[@]} pending control(s) selected}" level "$niveis" control "$SO_IDS" pending "${#pend[@]}" excluded "$FORA"
 
-    agora="$(date +%Y%m%d-%H%M%S)"
+    # Como esta execução aparece no relatório do dia: "Apply Low", "Apply Full", "Apply 2.4.1.2, 2.4.1.3"
+    if [[ "$ACAO" != check ]]; then
+        a="${SO_IDS//[!,]/}"
+        if ((FULL)); then ESCOLHIDO=Full
+        elif ((${#a} >= 3)); then ESCOLHIDO="$((${#a} + 1)) ${PT:+controles}${EN:+controls}"
+        elif [[ -n "$SO_IDS" ]]; then ESCOLHIDO="${SO_IDS//,/, }"
+        elif [[ -n "$SO_NIVEIS" ]]; then ESCOLHIDO="${niveis//,/, }"; fi
+        for a in "${TODOS[@]}"; do [[ ",$FORA," != *",$a,"* || "${SITUACAO[$a]}" != pendente ]] || DE_FORA+="${DE_FORA:+,}$a"; done
+    fi
+
     case "$ACAO" in
-        check) grava_relatorio "$agora"; mostra_proximo ;;
-        analyze) analisa ;;
-        simulate)
-            for a in "${pend[@]}"; do FEITO[$a]="Seria aplicado|${PT:+Simulação: nada foi alterado.}${EN:+Simulation: nothing was changed.}"; done
-            ((!FULL)) || aviso_full "${pend[@]}"
-            grava_relatorio "$agora"; echo "${PT:+Simulação: nada foi alterado.}${EN:+Simulation: nothing was changed.}" ;;
-        apply)
-            ((${#pend[@]})) || grava_relatorio "$agora"
-            aplica || rc=$? ;;
+        check)
+            tira_foto 0 || { falha ERROR "" BACKUP_FAILED "${PT:+Não consegui gravar o backup.}${EN:+Could not write the backup.}" "${PT:+Veja se $RAIZ_FIXA e $RAIZ_TMP têm espaço e aceitam gravação.}${EN:+Check whether $RAIZ_FIXA and $RAIZ_TMP have space and accept writes.}" "$RAIZ_FIXA/$FOTO"; termina 1; }
+            SAIDA[backup]="$FOTO"; echo
+            if ((FOTO_NOVA)); then log_ok "${PT:+Backup salvo em $RAIZ_FIXA/$FOTO}${EN:+Backup saved to $RAIZ_FIXA/$FOTO}"
+            else log_ok "${PT:+Nada mudou desde o último Check. O backup continua valendo: $RAIZ_FIXA/$FOTO}${EN:+Nothing changed since the last Check. The backup is still valid: $RAIZ_FIXA/$FOTO}"; fi
+            echo "  ${PT:+Se algo der errado depois do Apply, o Restore volta a máquina para este ponto.}${EN:+If something goes wrong after Apply, Restore brings the machine back to this point.}"
+            fecha_relatorio; mostra_proximo ;;
+        analyze)
+            if ((${#pend[@]} == 0)); then log_ok "${PT:+Nada a mudar.}${EN:+Nothing to change.}"
+            else ((!FULL)) || aviso_full "${pend[@]}"; analisa; fi
+            fecha_relatorio
+            echo "${PT:+Nada foi alterado.}${EN:+Nothing was changed.}" ;;
+        apply) aplica || rc=$? ;;
     esac
     termina "$rc"
 }

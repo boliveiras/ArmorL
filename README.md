@@ -28,13 +28,24 @@ sudo bash ArmorL.sh
 
 Ele abre um menu. Você escolhe a ação, o nível e, na hora de aplicar, marca os controles com as setas e o espaço. A ordem que recomendo:
 
-1. **Check**: a foto de hoje, com a porcentagem de adesão à baseline. Só lê.
-2. **Analyze**: procura quem usa o que vai mudar e sugere o que deixar de fora. Só lê.
-3. **Simulate**: cada valor atual e o novo, sem mudar nada.
-4. **Apply**: faz o backup e muda só o que está pendente. Reinicie e use a máquina por alguns dias.
-5. **Restore**: volta ao que era. Teste a volta antes de precisar dela.
+1. **Check**: mede a adesão à baseline e salva o backup da máquina como ela está. É a garantia de que dá para voltar.
+2. **Analyze**: mostra o valor de hoje e o novo de cada controle, procura quem usa o que vai mudar e sugere o que deixar de fora. Não muda nada.
+3. **Apply**: aplica o que você escolheu. Reinicie e use a máquina por alguns dias.
+4. **Restore**: volta a máquina para o Check. Teste a volta antes de precisar dela.
+
+O Apply não cria backup, ele usa o do Check. Se você esquecer o Check, ele salva um antes de mudar qualquer coisa e avisa.
 
 Antes de aplicar, crie um ponto de restauração, com snapshot ou Timeshift. O script lembra você disso. Em acesso por SSH, mantenha uma segunda sessão aberta.
+
+### Um nível por vez
+
+O Restore volta para um Check e desfaz tudo o que foi aplicado depois dele. Para poder desfazer só o último nível, rode um Check antes de cada um:
+
+```
+Check → Apply baixo → reinicia → Check → Apply médio → reinicia → Check
+```
+
+Assim, se o médio der problema, o Restore tira só o médio e o baixo continua. Sem o Check do meio, os dois saem juntos.
 
 ## Para automatizar
 
@@ -52,8 +63,8 @@ Com `--silent` ele não pergunta nada, responde uma linha de JSON e termina com 
 
 Tudo fica em `/var/backups/armor`, com uma cópia em `/tmp/hardening`, que some no reboot:
 
-- **Um relatório em Excel por execução**, com a data no nome. O do Check mostra como a máquina está. O do Apply compara como estava com como ficou, por exemplo: "subiu de 61,0% para 83,5%".
-- **O backup** de cada aplicação, em uma pasta com a data.
+- **Um relatório em Excel por dia**, com a máquina e a data no nome: `MAQUINA-30-12-2026.xlsx`. Cada execução entra no mesmo arquivo, com a hora, o que foi feito e como a adesão mudou, por exemplo: "7,1% → 28,6%".
+- **O backup** de cada Check, em uma pasta com a data e a hora.
 - **O `execution.log`**, em formato syslog (RFC 5424). Cada erro traz um código, o motivo e o que fazer.
 
 O Excel usa o `python3`, que já vem no Ubuntu. Sem ele, o relatório sai em CSV. As mensagens saem em português ou inglês, conforme o sistema.
